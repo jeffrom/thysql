@@ -2,6 +2,9 @@
 //! targets the terminal directly so reports do not enter query or tee output.
 
 const std = @import("std");
+const Options = @import("options.zig");
+const OptionFile = @import("option_file.zig");
+const Password = @import("password.zig");
 
 pub const max_sequence_bytes = 2048;
 pub const max_arguments = 64;
@@ -336,7 +339,7 @@ test "invalid replacement command clears the previous record" {
     try std.testing.expectEqualStrings(expected, writer.written());
 }
 
-test "canonical arguments pin target and credential source" {
+test "canonical arguments parse as a locked target and retain credential precedence" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -355,14 +358,54 @@ test "canonical arguments pin target and credential source" {
     };
     const args = try buildArguments(allocator, "/usr/local/bin/thysql", base);
     try std.testing.expectEqualStrings("/usr/local/bin/thysql", args[0]);
-    try std.testing.expectEqualStrings("--no-defaults", args[1]);
-    try std.testing.expectEqualStrings("--connection=primary", args[2]);
-    try std.testing.expect(!hasArgument(args, "--protocol=default"));
-    try std.testing.expect(hasArgument(args, "--socket=/private/tmp/thysql-resume-mariadb/db.sock"));
-    try std.testing.expect(hasArgument(args, "--no-password"));
-    try std.testing.expect(!hasArgument(args, "--password"));
-    try std.testing.expect(hasArgument(args, "--ssl-ca="));
-    try std.testing.expect(hasArgument(args, "--ssl-key="));
+    try std.testing.expect(hasArgument(args, "--connection=primary"));
+
+    var env = Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("MYSQL_PWD", "environment-secret");
+
+    var parsed = try Options.parseWithSettings(allocator, args, 2, &env, &.{});
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqualStrings("localhost", parsed.host);
+    try std.testing.expectEqualStrings("root", parsed.user);
+    try std.testing.expectEqualStrings("resume_a", parsed.database);
+    try std.testing.expectEqualStrings("/private/tmp/thysql-resume-mariadb/db.sock", parsed.socket);
+    try std.testing.expectEqual(Options.Protocol.socket, parsed.protocol);
+    try std.testing.expect(!parsed.tls.enabled);
+    try std.testing.expectEqualStrings("", parsed.tls.ca);
+    try std.testing.expect(parsed.password_source == .literal);
+    try std.testing.expectEqualStrings("", parsed.password_source.literal);
+
+    const locked = parsed.lockedFields();
+    inline for (.{ .host, .port, .user, .database, .socket, .protocol, .ssl }) |field| {
+        try std.testing.expect(locked.contains(field));
+    }
+
+    const json_settings = Password.Settings{
+        .host = "changed.example",
+        .port = 4406,
+        .user = "changed-user",
+        .database = "changed-db",
+        .socket = "/tmp/changed.sock",
+        .protocol = .tcp,
+    };
+    Password.applySettings(&parsed, json_settings, locked);
+    try std.testing.expectEqualStrings("localhost", parsed.host);
+    try std.testing.expectEqualStrings("root", parsed.user);
+    try std.testing.expectEqualStrings("resume_a", parsed.database);
+    try std.testing.expectEqual(@as(u32, 3306), parsed.port);
+    try std.testing.expectEqualStrings("/private/tmp/thysql-resume-mariadb/db.sock", parsed.socket);
+    try std.testing.expectEqual(Options.Protocol.socket, parsed.protocol);
+    const password_env_args = [_][]const u8{ "thysql", "--no-defaults", "--host=localhost" };
+    const no_password_args = [_][]const u8{ "thysql", "--no-defaults", "--host=localhost", "--no-password" };
+    var no_password = try Options.parseWithSettings(allocator, &no_password_args, 2, &env, &.{});
+    defer no_password.deinit(allocator);
+    try std.testing.expectEqualStrings("", no_password.password_source.literal);
+
+    const disabled_no_password = [_]OptionFile.Setting{.{ .name = "no-password", .value = "0" }};
+    var existing_source = try Options.parseWithSettings(allocator, &password_env_args, 2, &env, &disabled_no_password);
+    defer existing_source.deinit(allocator);
+    try std.testing.expectEqualStrings("environment-secret", existing_source.password_source.literal);
 
     var tcp = base;
     tcp.protocol = "tcp";

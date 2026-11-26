@@ -261,6 +261,24 @@ Errors go to stderr, and thysql exits 1. An unknown name can come with a suggest
 `did you mean "main/ro"?`. A directory with no `default-conn` lists its children, so you
 can pick one.
 
+## terminal resume
+
+When a terminal provides a valid `OSC7577_TOKEN`, thysql automatically reports its current
+connection while running an interactive session with terminal stdout. Reports go directly to
+the terminal, so they do not appear in query output, a pager, or a `--tee` file. Batch input,
+`-e`, and redirected stdout do not register a session.
+
+The report describes the current executable, connection, database, statement delimiter, and
+resolved connection settings. A terminal can use it to start a fresh thysql process after a
+terminal restart. Credentials are reacquired through the configured auth command or keychain,
+or by prompting again; password bytes are never included in the report. Keep the helper command
+and any files it needs available in the new process environment.
+
+Resume starts a new database session. It does not replay SQL or restore open transactions,
+temporary tables, session variables, prepared statements, or other server-side state. Draft SQL
+recovery is a separate follow-up and is not part of terminal resume. Explicit `quit`/`exit` and
+intentional Ctrl-D clear the report; SIGHUP, SIGTERM, and terminal loss retain it for recovery.
+
 ## authentication
 
 The password comes from one source. Each of these sets it, and the last one set wins, as
