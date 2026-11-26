@@ -1666,6 +1666,7 @@ test {
         @import("server_error.zig"),
         @import("plan.zig"),
         @import("plan_labels.zig"),
+        @import("program_resume.zig"),
         @import("sql_completion.zig"),
         @import("sql_highlight.zig"),
         @import("syntax.zig"),
