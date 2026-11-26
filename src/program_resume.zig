@@ -7,6 +7,88 @@ pub const max_sequence_bytes = 2048;
 pub const max_arguments = 64;
 const Environ = std.process.Environ;
 
+pub const TargetSnapshot = struct {
+    host: []const u8,
+    user: []const u8,
+    database: []const u8,
+    port: u32,
+    socket: []const u8,
+    protocol: []const u8,
+    connect_timeout: u32,
+    tls_enabled: bool,
+    tls_verify: bool,
+    tls_values: [8][]const u8 = .{ "", "", "", "", "", "", "", "" },
+    auth: AuthSnapshot,
+    delimiter: []const u8 = ";",
+    connection: []const u8 = "",
+};
+
+pub const AuthSnapshot = union(enum) {
+    command: []const u8,
+    keychain: []const u8,
+    prompt,
+    passwordless,
+};
+
+/// Build a restart command from resolved target values. Defaults are disabled first;
+/// protocol=default is deliberately represented by omitting the protocol option.
+pub fn buildArguments(allocator: std.mem.Allocator, executable: []const u8, target: TargetSnapshot) ![][]const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    errdefer args.deinit(allocator);
+    try args.append(allocator, executable);
+    try args.append(allocator, "--no-defaults");
+    if (target.connection.len > 0) try addOption(allocator, &args, "connection", target.connection);
+
+    try addOption(allocator, &args, "host", target.host);
+    try addOption(allocator, &args, "user", target.user);
+    try addOption(allocator, &args, "database", target.database);
+    try addNumber(allocator, &args, "port", target.port);
+    if (target.protocol.len != 0 and !std.mem.eql(u8, target.protocol, "default")) {
+        if (std.mem.eql(u8, target.protocol, "socket")) {
+            try addOption(allocator, &args, "socket", target.socket);
+        } else if (std.mem.eql(u8, target.protocol, "tcp")) {
+            try addOption(allocator, &args, "socket", "");
+            try args.append(allocator, "--protocol=tcp");
+        } else return error.InvalidProtocol;
+    } else if (target.socket.len > 0) {
+        try addOption(allocator, &args, "socket", target.socket);
+    }
+    try addNumber(allocator, &args, "connect-timeout", target.connect_timeout);
+    inline for (.{ "ssl-ca", "ssl-capath", "ssl-cert", "ssl-key", "ssl-cipher", "ssl-crl", "ssl-crlpath", "tls-version" }, 0..) |name, i| {
+        try addOption(allocator, &args, name, target.tls_values[i]);
+    }
+    try args.append(allocator, if (target.tls_enabled) "--ssl" else "--skip-ssl");
+    try args.append(allocator, if (target.tls_verify) "--ssl-verify-server-cert=1" else "--ssl-verify-server-cert=0");
+    try addOption(allocator, &args, "delimiter", target.delimiter);
+    switch (target.auth) {
+        .command => |command| try addOption(allocator, &args, "auth-command", command),
+        .keychain => |account| {
+            try args.append(allocator, "--keychain");
+            if (account.len > 0) try addOption(allocator, &args, "keychain-account", account);
+        },
+        .prompt => try args.append(allocator, "--password"),
+        .passwordless => try args.append(allocator, "--no-password"),
+    }
+    return args.toOwnedSlice(allocator);
+}
+
+fn addOption(allocator: std.mem.Allocator, args: *std.ArrayList([]const u8), name: []const u8, value: []const u8) !void {
+    const option = try std.fmt.allocPrint(allocator, "--{s}={s}", .{ name, value });
+    try args.append(allocator, option);
+}
+
+fn addNumber(allocator: std.mem.Allocator, args: *std.ArrayList([]const u8), name: []const u8, value: u32) !void {
+    const option = try std.fmt.allocPrint(allocator, "--{s}={d}", .{ name, value });
+    try args.append(allocator, option);
+}
+
+fn hasArgument(args: []const []const u8, wanted: []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, wanted)) return true;
+    }
+    return false;
+}
+
 pub const EncodeError = error{
     InvalidToken,
     InvalidPid,
@@ -252,4 +334,49 @@ test "invalid replacement command clears the previous record" {
     const expected = try encode(allocator, 1, 1, null, null, environment.get("OSC7577_TOKEN").?);
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(expected, writer.written());
+}
+
+test "canonical arguments pin target and credential source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base = TargetSnapshot{
+        .host = "localhost",
+        .user = "root",
+        .database = "resume_a",
+        .port = 3306,
+        .socket = "/private/tmp/thysql-resume-mariadb/db.sock",
+        .protocol = "socket",
+        .connect_timeout = 0,
+        .tls_enabled = false,
+        .tls_verify = false,
+        .auth = .passwordless,
+        .connection = "primary",
+    };
+    const args = try buildArguments(allocator, "/usr/local/bin/thysql", base);
+    try std.testing.expectEqualStrings("/usr/local/bin/thysql", args[0]);
+    try std.testing.expectEqualStrings("--no-defaults", args[1]);
+    try std.testing.expectEqualStrings("--connection=primary", args[2]);
+    try std.testing.expect(!hasArgument(args, "--protocol=default"));
+    try std.testing.expect(hasArgument(args, "--socket=/private/tmp/thysql-resume-mariadb/db.sock"));
+    try std.testing.expect(hasArgument(args, "--no-password"));
+    try std.testing.expect(!hasArgument(args, "--password"));
+    try std.testing.expect(hasArgument(args, "--ssl-ca="));
+    try std.testing.expect(hasArgument(args, "--ssl-key="));
+
+    var tcp = base;
+    tcp.protocol = "tcp";
+    tcp.socket = "";
+    tcp.auth = .{ .command = "print-secret" };
+    const tcp_args = try buildArguments(allocator, "/bin/thysql", tcp);
+    try std.testing.expect(hasArgument(tcp_args, "--protocol=tcp"));
+    try std.testing.expect(hasArgument(tcp_args, "--auth-command=print-secret"));
+
+    tcp.auth = .{ .keychain = "prod-account" };
+    const keychain_args = try buildArguments(allocator, "thysql", tcp);
+    try std.testing.expect(hasArgument(keychain_args, "--keychain-account=prod-account"));
+    try std.testing.expect(!hasArgument(keychain_args, "--password"));
+
+    tcp.protocol = "mystery";
+    try std.testing.expectError(error.InvalidProtocol, buildArguments(allocator, "thysql", tcp));
 }

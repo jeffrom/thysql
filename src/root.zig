@@ -24,6 +24,7 @@ const SyntaxDisplay = @import("syntax.zig").Display;
 const SqlHighlight = @import("sql_highlight.zig");
 const Theme = @import("theme.zig");
 const ChildEnvironment = @import("child_environment.zig");
+const ProgramResume = @import("program_resume.zig");
 const ConfigFile = @import("config_file.zig");
 pub const Unicode = @import("unicode.zig");
 
@@ -94,6 +95,38 @@ const ConnectionSwitch = struct {
 
 var sigint_requested = std.atomic.Value(bool).init(false);
 var query_executing = std.atomic.Value(bool).init(false);
+
+fn resumeArguments(allocator: Allocator, executable: []const u8, db: *const Mysql.DB, supplier: *const Password.Supplier, delimiter: []const u8) ![][]const u8 {
+    const socket = if (db.conn.unix_socket == null) "" else std.mem.sliceTo(db.conn.unix_socket, 0);
+    const protocol: []const u8 = if (socket.len > 0) "socket" else "tcp";
+    const auth: ProgramResume.AuthSnapshot = switch (supplier.source) {
+        .command => |command| .{ .command = command },
+        .keychain => |account| .{ .keychain = if (account.len == 0) supplier.connection else account },
+        .prompt => .prompt,
+        .literal => |password| if (password.len == 0) .passwordless else .prompt,
+    };
+    const target = ProgramResume.TargetSnapshot{
+        .host = if (db.conn.host == null) db.host else std.mem.sliceTo(db.conn.host, 0),
+        .user = if (db.conn.user == null) db.user else std.mem.sliceTo(db.conn.user, 0),
+        .database = if (db.conn.db == null) "" else std.mem.sliceTo(db.conn.db, 0),
+        .port = db.conn.port,
+        .socket = socket,
+        .protocol = protocol,
+        .connect_timeout = db.connect_timeout,
+        .tls_enabled = db.tls.enabled,
+        .tls_verify = db.tls.verify_server_cert,
+        .tls_values = .{ db.tls.ca, db.tls.capath, db.tls.cert, db.tls.key, db.tls.cipher, db.tls.crl, db.tls.crlpath, db.tls.tls_version },
+        .auth = auth,
+        .delimiter = delimiter,
+        .connection = supplier.connection,
+    };
+    return ProgramResume.buildArguments(allocator, executable, target);
+}
+
+fn unixTime(io: std.Io) u64 {
+    const timestamp = std.Io.Clock.real.now(io).toSeconds();
+    return if (timestamp > 0) @intCast(timestamp) else 1;
+}
 
 /// The password source for `options`, on the heap, since the DB keeps a pointer to it. The caller
 /// primes it, and `ConnectionSwitch.deinit` frees it.
@@ -1055,13 +1088,49 @@ const ReplContext = struct {
     client: *Client,
     repl: Repl,
     readline: *Readline.Session,
+    /// Reports use the real terminal writer, so redirected output never contains OSC 7577.
+    resume_enabled: bool = false,
 };
+
+fn reportResume(context: *ReplContext) void {
+    const env = context.switcher.env;
+    if (!context.resume_enabled) return;
+
+    var arena = std.heap.ArenaAllocator.init(context.db.allocator);
+    defer arena.deinit();
+    const executable = std.process.executablePathAlloc(context.io, arena.allocator()) catch null;
+    const cwd = std.process.currentPathAlloc(context.io, arena.allocator()) catch {
+        clearResume(context);
+        return;
+    };
+    if (executable) |path| {
+        const argv = resumeArguments(arena.allocator(), path, context.db, context.switcher.supplier.?, context.scanner.delimiterText()) catch null;
+        if (argv) |resume_argv| {
+            ProgramResume.report(context.db.allocator, env, context.readline.stdout, @intCast(std.c.getpid()), unixTime(context.io), resume_argv, cwd);
+            return;
+        }
+    }
+    clearResume(context);
+}
+
+fn clearResume(context: *ReplContext) void {
+    if (!context.resume_enabled) return;
+    ProgramResume.clear(context.db.allocator, context.switcher.env, context.readline.stdout, @intCast(std.c.getpid()), unixTime(context.io));
+}
+
+fn reportResumeCallback(opaque_context: ?*anyopaque) void {
+    const context: *ReplContext = @ptrCast(@alignCast(opaque_context.?));
+    reportResume(context);
+}
 
 /// Runs one statement typed at the prompt. Errors are printed, and the REPL keeps going.
 /// Statements from a sourced file are run, but they are not added to history.
 fn executeReplQuery(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query) !bool {
     const allocator = context.db.allocator;
     const command = ClientCommand.parse(query.sql);
+    // Sourced input can switch targets before running a long subsequent statement.
+    // Publish each completed statement, while quit leaves clearing to readOneLine.
+    defer if (command == null or command.?.kind != .quit) reportResume(context);
     if (context.session.depth == 0) {
         if (command == null) {
             try rememberLastQuery(allocator, context.last_query, query);
@@ -1122,7 +1191,12 @@ fn readOneLine(
             scanner.reset();
             return false;
         },
-        .eof => return true,
+        .eof => {
+            if (std.Io.File.stdin().isTty(io) catch false) {
+                clearResume(context);
+            }
+            return true;
+        },
     };
     defer db.allocator.free(line);
     context.client.echoInput(prompt, line);
@@ -1146,7 +1220,10 @@ fn readOneLine(
     if (scanner.atStatementStart() and std.mem.indexOf(u8, line, scanner.delimiterText()) == null) {
         if (ClientCommand.parse(line)) |command| {
             _ = runClientCommand(context.client, db, stdout, stdout, null, &context.repl, scanner.delimiterText(), context.switcher, command) catch |err| switch (err) {
-                error.ClientQuit => return true,
+                error.ClientQuit => {
+                    clearResume(context);
+                    return true;
+                },
                 error.AuthRefreshStopsInput => {
                     scanner.reset();
                     try stdout.flush();
@@ -1160,7 +1237,10 @@ fn readOneLine(
     }
 
     feedInteractiveInput(context, stdout, stderr, line, true) catch |err| switch (err) {
-        error.ClientQuit => return true,
+        error.ClientQuit => {
+            clearResume(context);
+            return true;
+        },
         // Unwind sourced files (even with --force) and discard the rest of this input.
         error.AuthRefreshStopsInput => scanner.reset(),
         else => return err,
@@ -1473,12 +1553,15 @@ pub fn runREPL(
         .client = &client,
         .repl = repl,
         .readline = readline,
+        .resume_enabled = stdout_is_tty and env.get("OSC7577_TOKEN") != null,
     };
+    readline.setResumeCallback(&context, reportResumeCallback);
     // The session's REPL is the one in the context, which holds a copy of `repl`. The theme is
     // applied here, so a pair starts listening for appearance changes.
     switcher.repl = &context.repl;
     applyTheme(&switcher, &context.repl, theme_choice);
     while (true) {
+        reportResume(&context);
         const done = try readOneLine(&context, out, stderr, env);
         if (done) {
             break;

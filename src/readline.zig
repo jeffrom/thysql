@@ -58,6 +58,9 @@ pub const Session = struct {
     analysis: Analysis = .{},
     /// The SIGWINCH action that was installed before `setup`, restored by `deinit`.
     old_winch: std.posix.Sigaction = undefined,
+    old_sigcont: std.posix.Sigaction = undefined,
+    resume_callback: ?*const fn (?*anyopaque) void = null,
+    resume_context: ?*anyopaque = null,
 
     /// Sets up the line editor for the interactive client. Lines are read from stdin and
     /// written to `out`. Tab completes the names and keywords that fit the context of the cursor,
@@ -108,11 +111,18 @@ pub const Session = struct {
             .flags = 0,
         };
         std.posix.sigaction(.WINCH, &winch, &self.old_winch);
+        const cont: std.posix.Sigaction = .{
+            .handler = .{ .handler = handleSigcont },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(.CONT, &cont, &self.old_sigcont);
         return self;
     }
 
     pub fn deinit(self: *Session) void {
         std.posix.sigaction(.WINCH, &self.old_winch, null);
+        std.posix.sigaction(.CONT, &self.old_sigcont, null);
         self.repl.deinit();
         self.completion.scratch.deinit();
         if (self.history) |*file| file.deinit();
@@ -120,6 +130,11 @@ pub const Session = struct {
         self.joined.deinit(self.gpa);
         self.analysis.deinit(self.gpa);
         self.gpa.destroy(self);
+    }
+
+    pub fn setResumeCallback(self: *Session, context: *anyopaque, callback: *const fn (?*anyopaque) void) void {
+        self.resume_context = context;
+        self.resume_callback = callback;
     }
 
     /// Reads one line, shown after `prompt`. `pending` is the statement that the line continues,
@@ -262,9 +277,14 @@ const idle_delay_ms = 200;
 
 /// Set by the SIGWINCH handler when the terminal is resized.
 var winch_requested = std.atomic.Value(bool).init(false);
+var sigcont_requested = std.atomic.Value(bool).init(false);
 
 fn handleSigwinch(_: std.posix.SIG) callconv(.c) void {
     winch_requested.store(true, .release);
+}
+
+fn handleSigcont(_: std.posix.SIG) callconv(.c) void {
+    sigcont_requested.store(true, .release);
 }
 
 /// The result of the last idle check of the line, and the error that it found, if any.
@@ -307,6 +327,10 @@ const Analysis = struct {
 fn idleTick(context: ?*anyopaque, line: []const u8, cursor: usize) bool {
     const session: *Session = @ptrCast(@alignCast(context.?));
     const resized = winch_requested.swap(false, .acq_rel);
+    if (sigcont_requested.swap(false, .acq_rel)) {
+        if (session.resume_callback) |callback| callback(session.resume_context);
+        return true;
+    }
     if (!session.syntax.enabled) return resized;
     if (session.analysis.valid and session.analysis.cursor == cursor and session.analysis.lineIs(line)) return resized;
     session.analyze(line, cursor) catch return resized;

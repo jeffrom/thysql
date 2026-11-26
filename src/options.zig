@@ -55,6 +55,7 @@ pub const Id = enum {
     port,
     user,
     password,
+    no_password,
     socket,
     protocol,
     connect_timeout,
@@ -126,6 +127,7 @@ pub const specs = [_]Spec{
     .{ .id = .port, .long = "port", .short = 'P', .arg = .required, .arg_name = "#", .group = .connection, .help = "Port number. Defaults to $MYSQL_TCP_PORT, then 3306. Selects TCP." },
     .{ .id = .user, .long = "user", .short = 'u', .arg = .required, .arg_name = "name", .group = .connection, .help = "User for login. Defaults to $USER when set." },
     .{ .id = .password, .long = "password", .short = 'p', .arg = .optional, .group = .connection, .help = "Prompt for password without echoing input." },
+    .{ .id = .no_password, .long = "no-password", .group = .connection, .help = "Do not use a password." },
     .{ .id = .socket, .long = "socket", .short = 'S', .arg = .required, .arg_name = "path", .group = .connection, .help = "Unix socket file to use. Selects the socket protocol." },
     .{ .id = .protocol, .long = "protocol", .arg = .required, .arg_name = "name", .group = .connection, .help = "Connection protocol: tcp or socket. Socket applies only to host localhost." },
     .{ .id = .connect_timeout, .long = "connect-timeout", .arg = .required, .arg_name = "#", .group = .connection, .help = "Seconds to wait for the connection to open. Defaults to the library's timeout." },
@@ -776,6 +778,9 @@ fn applyFileFlag(options: *Options, id: Id, enabled: bool) void {
         .no_parser => options.parser = !enabled,
         // keychain = 0 leaves the password source as it is.
         .keychain => if (enabled) useKeychain(options),
+        .no_password => if (enabled) {
+            options.password_source = .{ .literal = "" };
+        },
         // Every other flag is caught by the spec-coverage test below.
         else => unreachable,
     }
@@ -817,6 +822,7 @@ fn apply(allocator: Allocator, options: *Options, id: Id, value: ?[]const u8) Er
             }
             options.password_source = .prompt;
         },
+        .no_password => options.password_source = .{ .literal = "" },
         .execute => {
             const sql = try requiredValue(value);
             if (options.execute) |*text| {
