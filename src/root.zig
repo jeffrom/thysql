@@ -23,6 +23,7 @@ const Syntax = @import("syntax.zig").Syntax;
 const SyntaxDisplay = @import("syntax.zig").Display;
 const SqlHighlight = @import("sql_highlight.zig");
 const Theme = @import("theme.zig");
+const ChildEnvironment = @import("child_environment.zig");
 const ConfigFile = @import("config_file.zig");
 pub const Unicode = @import("unicode.zig");
 
@@ -1002,11 +1003,14 @@ fn openEditorForQuery(
     defer argv.deinit(allocator);
     try appendEditorArgv(allocator, &argv, editor, path);
 
+    var child_env = try ChildEnvironment.filteredCopy(allocator, env);
+    defer child_env.deinit();
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
+        .environ_map = &child_env,
     }) catch |err| {
         try stderr.print("Editor command failed: {s}: {}\n", .{ editor, err });
         return null;
@@ -1395,6 +1399,7 @@ pub fn runREPL(
     defer db.close();
 
     var client = Client.init(allocator, io, stdout, options.isBatch(stdin_is_tty));
+    client.environment = env;
     defer client.deinit();
     client.show_warnings = options.show_warnings;
 

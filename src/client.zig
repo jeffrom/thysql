@@ -12,6 +12,7 @@ const Mysql = @import("mysql.zig");
 const Options = @import("options.zig");
 const Clipboard = @import("clipboard.zig");
 const Prompt = @import("prompt.zig");
+const ChildEnvironment = @import("child_environment.zig");
 
 const tee_buffer_len = 4096;
 
@@ -19,6 +20,7 @@ allocator: Allocator,
 io: std.Io,
 /// Stdout without the tee copy. Result sets go here, or to the pager.
 stdout: *std.Io.Writer,
+environment: ?*const std.process.Environ.Map = null,
 /// Batch input has no pager and no tee file, as in mysql.cc.
 batch: bool,
 show_warnings: bool = false,
@@ -378,9 +380,13 @@ pub const ResultSink = struct {
 
         // Flush first, so text printed before the pager starts stays in order.
         try client.stdout.flush();
+        const source = client.environment orelse return error.MissingChildEnvironment;
+        var environ = try ChildEnvironment.filteredCopy(client.allocator, source);
+        defer environ.deinit();
         self.child = std.process.spawn(client.io, .{
             .argv = &.{ "/bin/sh", "-c", command },
             .stdin = .pipe,
+            .environ_map = &environ,
         }) catch |err| {
             try client.stdout.print("Cannot start pager '{s}': {s}. Printing to stdout.\n", .{ command, @errorName(err) });
             return;

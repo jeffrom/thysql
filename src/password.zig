@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Options = @import("options.zig");
 const OptionFile = @import("option_file.zig");
 const Keychain = @import("keychain.zig");
+const ChildEnvironment = @import("child_environment.zig");
 
 /// A password for one connect. It is NUL-terminated for the C library. `deinit` zeroes
 /// the bytes before freeing them.
@@ -426,12 +427,8 @@ fn readOutput(io: std.Io, child: *std.process.Child, buffer: []u8, timeout_ms: u
 
 /// The environment for the auth command: a copy of thysql's environment, plus THYSQL_*.
 fn commandEnvironment(allocator: Allocator, context: FetchContext) !std.process.Environ.Map {
-    var env = std.process.Environ.Map.init(allocator);
+    var env = try ChildEnvironment.filteredCopy(allocator, context.env);
     errdefer env.deinit();
-    var entries = context.env.iterator();
-    while (entries.next()) |entry| {
-        try env.put(entry.key_ptr.*, entry.value_ptr.*);
-    }
 
     const target = context.target;
     const port = try std.fmt.allocPrint(allocator, "{d}", .{target.port});

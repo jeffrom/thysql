@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Environ = std.process.Environ;
+const ChildEnvironment = @import("child_environment.zig");
 
 pub const Backend = enum {
     command,
@@ -48,7 +49,7 @@ pub const Config = struct {
 /// the real terminal output, so the escape stays out of the tee file.
 pub fn copy(io: std.Io, config: Config, terminal: *std.Io.Writer, bytes: []const u8) !Outcome {
     if (config.command.len > 0) {
-        return switch (runCopier(io, &.{ "/bin/sh", "-c", config.command }, bytes)) {
+        return switch (runCopier(io, &.{ "/bin/sh", "-c", config.command }, bytes, config.env)) {
             .copied => .{ .copied = .command },
             .failed, .missing => .{ .failed = .command },
         };
@@ -57,13 +58,13 @@ pub fn copy(io: std.Io, config: Config, terminal: *std.Io.Writer, bytes: []const
         return sendOsc52(terminal, config.osc52_max_bytes, bytes);
     }
     if (builtin.os.tag == .macos) {
-        if (tryTool(io, .pbcopy, &.{"pbcopy"}, bytes)) |outcome| return outcome;
+        if (tryTool(io, .pbcopy, &.{"pbcopy"}, bytes, config.env)) |outcome| return outcome;
     } else {
         if (envSet(config.env, "WAYLAND_DISPLAY")) {
-            if (tryTool(io, .wl_copy, &.{"wl-copy"}, bytes)) |outcome| return outcome;
+            if (tryTool(io, .wl_copy, &.{"wl-copy"}, bytes, config.env)) |outcome| return outcome;
         }
-        if (tryTool(io, .xclip, &.{ "xclip", "-selection", "clipboard" }, bytes)) |outcome| return outcome;
-        if (tryTool(io, .xsel, &.{ "xsel", "--clipboard", "--input" }, bytes)) |outcome| return outcome;
+        if (tryTool(io, .xclip, &.{ "xclip", "-selection", "clipboard" }, bytes, config.env)) |outcome| return outcome;
+        if (tryTool(io, .xsel, &.{ "xsel", "--clipboard", "--input" }, bytes, config.env)) |outcome| return outcome;
     }
     return sendOsc52(terminal, config.osc52_max_bytes, bytes);
 }
@@ -86,8 +87,8 @@ fn sendOsc52(terminal: *std.Io.Writer, max_bytes: u64, bytes: []const u8) !Outco
 }
 
 /// One platform tool. Null when the tool is not installed, so the next backend is tried.
-fn tryTool(io: std.Io, backend: Backend, argv: []const []const u8, bytes: []const u8) ?Outcome {
-    return switch (runCopier(io, argv, bytes)) {
+fn tryTool(io: std.Io, backend: Backend, argv: []const []const u8, bytes: []const u8, environment: ?*const Environ.Map) ?Outcome {
+    return switch (runCopier(io, argv, bytes, environment)) {
         .copied => .{ .copied = backend },
         .failed => .{ .failed = backend },
         .missing => null,
@@ -98,11 +99,17 @@ const Run = enum { copied, failed, missing };
 
 /// Starts `argv` with `bytes` on stdin and waits for it. Its stdout is ignored, so a clipboard
 /// tool that forks to keep serving the selection does not hold the terminal.
-fn runCopier(io: std.Io, argv: []const []const u8, bytes: []const u8) Run {
+fn runCopier(io: std.Io, argv: []const []const u8, bytes: []const u8, environment: ?*const Environ.Map) Run {
+    var child_environment: ?Environ.Map = null;
+    if (environment) |source| {
+        child_environment = ChildEnvironment.filteredCopy(std.heap.page_allocator, source) catch return .missing;
+    }
+    defer if (child_environment) |*map| map.deinit();
     var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .ignore,
+        .environ_map = if (child_environment) |*map| map else null,
     }) catch return .missing;
 
     var buffer: [4096]u8 = undefined;
