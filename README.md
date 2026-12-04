@@ -433,6 +433,18 @@ at the start of a statement, such as `\P less` on its own line.
   thysql's own command, not from mysql.cc. See [output formats](#output-formats).
 - `\replicas N`: runs the statement once on each backend that N fresh connections reach.
   thysql's own command. See [replicas](#replicas).
+- `\watch [s]`: runs the pending statement, or else the last one, on the same session, then
+  again `s` seconds (default 2, fractions allowed) after each run ends. The first result
+  prints at once. After that the whole result prints again only when it changed: a row, the
+  row order, a NULL, a column, or for a statement without rows its affected rows and info.
+  Timing alone is not a change, and an unchanged run prints nothing. An error prints once
+  and ends the watch, and Ctrl-C returns to the prompt. Keep the order fixed with
+  `ORDER BY`, since a new order counts as a change. This is thysql's own command.
+
+  ```text
+  thysql> select id, state from jobs where state <> 'done' order by id
+      -> \watch 5
+  ```
 - Flags: `--pager[=cmd]`, `--tee=file`, `--show-warnings`. Pager and tee are
   interactive only, as in mysql.cc.
 
