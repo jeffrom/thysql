@@ -25,6 +25,8 @@ pub const Formatted = struct {
     /// True when the text ends in a `--` or `#` comment, so anything added after it on the same
     /// line, such as a delimiter, would be part of the comment.
     ends_in_line_comment: bool,
+    /// True when the statement was laid out as a query. False when it was kept as typed.
+    laid_out: bool,
 
     pub fn deinit(self: *Formatted, allocator: Allocator) void {
         allocator.free(self.text);
@@ -76,7 +78,8 @@ pub fn format(allocator: Allocator, sql: []const u8, options: SqlLexer.Options) 
 
     var layout: Layout = .{ .allocator = allocator, .sql = sql, .tokens = tokens };
     defer layout.deinit();
-    if (isQuery(sql, tokens)) {
+    const laid_out = isQuery(sql, tokens);
+    if (laid_out) {
         try layout.run();
     } else {
         try layout.keepAsTyped();
@@ -90,6 +93,7 @@ pub fn format(allocator: Allocator, sql: []const u8, options: SqlLexer.Options) 
         .pieces = try layout.pieces.toOwnedSlice(allocator),
         .source_len = sql.len,
         .ends_in_line_comment = ends_in_line_comment,
+        .laid_out = laid_out,
     };
 }
 
