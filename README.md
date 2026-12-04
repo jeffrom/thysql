@@ -431,6 +431,8 @@ at the start of a statement, such as `\P less` on its own line.
 - `rehash`, `\#`: reloads the names used for completion.
 - `yank [format]`, `\y [format]`: copies the last result set to the clipboard. This is
   thysql's own command, not from mysql.cc. See [output formats](#output-formats).
+- `\replicas N`: runs the statement once on each backend that N fresh connections reach.
+  thysql's own command. See [replicas](#replicas).
 - Flags: `--pager[=cmd]`, `--tee=file`, `--show-warnings`. Pager and tee are
   interactive only, as in mysql.cc.
 
@@ -541,6 +543,49 @@ clipboard-format = csv
 clipboard-command = pbcopy
 clipboard-max-bytes = 512K
 ```
+
+## replicas
+
+`\replicas N` makes N fresh connections through the endpoint in use, such as a reader
+endpoint in front of several replicas, and runs the statement once on each distinct backend
+they reach. It acts on the statement being typed, else the last one, failed or not.
+
+```
+thysql> select count(*) as pending from jobs where state = 'pending'
+    -> \replicas 4
+[1/4] reader-a:3306 (server_id 101)
++---------+
+| pending |
++---------+
+|      12 |
++---------+
+1 row in set (0.002 sec)
+
+[2/4] reader-a:3306 (server_id 101) (already seen on attempt 1)
+[3/4] reader-b:3306 (server_id 102)
++---------+
+| pending |
++---------+
+|       9 |
++---------+
+1 row in set (0.002 sec)
+
+[4/4] connection failed: Can't connect to server on 'reader.db.internal' (110)
+4 attempts, 2 distinct replicas, 1 repeat, 1 connection failure
+```
+
+- Each attempt opens its own connection with the current settings and database. An auth
+  command runs again for it. Your session is not used, so its transaction, variables and
+  connection ID are as they were. Each sample starts a new session, without your `@` variables.
+- A backend is named by `SELECT @@hostname, @@port, @@server_id`, asked before the statement
+  runs. A backend seen before is reported and not asked again, even when its run failed.
+- A connection or that lookup failing uses up its attempt. A failed statement prints its
+  error under its backend, and sampling goes on.
+- Ctrl-C stops sampling. A statement in flight gets `KILL QUERY` on its own backend, from a new
+  connection that first checks it reached that backend.
+- The statement runs once per backend, so keep to reads.
+- Ctrl-C does not reach an auth command or pager that `\replicas` starts. Sampling stops
+  once it returns.
 
 ## prompt
 
