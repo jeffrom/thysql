@@ -441,6 +441,24 @@ of a statement. In batch input, a named command such as `quit` must end with its
 delimiter, unless it is the last input. Batch input ignores `prompt`, and `rehash`
 does nothing there, as in mysql.cc.
 
+### format a statement
+
+`\f` on its own line puts the statement in the line editor, one clause per line, and
+runs nothing. It takes the statement you are typing, else the last one you ran. Change
+it and press Enter, or press Ctrl-C to drop it. The tokens keep their case and spelling,
+and comments stay where they are.
+
+```text
+thysql> select id, name from people where id = 7
+    -> \f
+thysql> select id, name
+from people
+where id = 7
+```
+
+Add `;` and press Enter to run it. A statement recalled from before keeps its delimiter,
+or its `\G` or `\J`, so Enter alone runs it again.
+
 ## output formats
 
 | Format | Output |
@@ -777,6 +795,8 @@ The parser is used in these ways:
   The traditional table, `FORMAT=TREE`, `FORMAT=JSON` (both of MySQL's versions and
   MariaDB's) and `EXPLAIN ANALYZE` are read; no other query is sent. A statement with
   a line wider than the terminal is shown broken at its clauses, here and after errors.
+  After an error, a query that is too wide is shown as `\f` formats it, with its
+  subqueries indented, and each label stays under the same text.
 - **Completion.** Tab and the hint take the parser's candidates at the cursor, and the
   names come from the names that completion loads. When the parser gives nothing, the
   lexer's context is used.
