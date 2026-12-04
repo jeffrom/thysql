@@ -431,6 +431,11 @@ at the start of a statement, such as `\P less` on its own line.
 - `rehash`, `\#`: reloads the names used for completion.
 - `yank [format]`, `\y [format]`: copies the last result set to the clipboard. This is
   thysql's own command, not from mysql.cc. See [output formats](#output-formats).
+- `\f`, `\replicas N` and `\watch [s]` are thysql's own statement tools. Each goes on its own
+  line, at the main or `->` prompt, and acts on the statement being typed, else the last one
+  run, failed or not. They are interactive only.
+- `\f`: puts the statement, formatted, in the line editor. See
+  [format a statement](#format-a-statement).
 - `\replicas N`: runs the statement once on each backend that N fresh connections reach.
   thysql's own command. See [replicas](#replicas).
 - `\watch [s]`: runs the pending statement, or else the last one, on the same session, then
