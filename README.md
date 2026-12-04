@@ -520,6 +520,8 @@ thysql> \y csv
 Copied 50 rows as csv to the clipboard (1.2 KB).
 ```
 
+Tab completes the format: `\y j<Tab>` becomes `\y json`, and `\y <Tab>` lists them all.
+
 - Only the last result set of a statement is kept. A statement that returns no result set
   leaves it alone. A result set over `clipboard-max-bytes` is not kept, and `\y` says so.
 - `clipboard-max-bytes` defaults to `64M`. Sizes take `K`, `M` or `G` for powers of 1024, or

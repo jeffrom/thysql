@@ -223,14 +223,27 @@ fn parseSeconds(text: []const u8) ?u64 {
 /// the word, and the cursor is in the name. Null otherwise. The name is the text from there to `cursor`,
 /// and it has no whitespace in it. Only a line that starts with the command counts.
 pub fn connectionNameStart(line: []const u8, cursor: usize) ?usize {
+    return firstArgumentStart(line, cursor, "\\C", "connection");
+}
+
+/// Where the format starts when `line` is `\y format` or `yank format`, with any case for the word,
+/// and the cursor is in the format. Null otherwise, as for `connectionNameStart`.
+pub fn yankFormatStart(line: []const u8, cursor: usize) ?usize {
+    return firstArgumentStart(line, cursor, "\\y", "yank");
+}
+
+/// Where the first argument starts when `line` starts with the backslash form `short`, or with the
+/// word `word` in any case, then whitespace, and the cursor is in that argument. Null otherwise. The
+/// argument is the text from there to `cursor`, and it has no whitespace in it.
+fn firstArgumentStart(line: []const u8, cursor: usize, short_form: []const u8, word: []const u8) ?usize {
     const first = std.mem.indexOfNone(u8, line, whitespace) orelse return null;
     if (cursor <= first) return null;
     const head = line[first..cursor];
 
-    const command_len: usize = if (std.mem.startsWith(u8, head, "\\C"))
-        2
-    else if (head.len > 10 and std.ascii.eqlIgnoreCase(head[0..10], "connection"))
-        10
+    const command_len: usize = if (std.mem.startsWith(u8, head, short_form))
+        short_form.len
+    else if (head.len > word.len and std.ascii.eqlIgnoreCase(head[0..word.len], word))
+        word.len
     else
         return null;
     if (command_len >= head.len or !std.ascii.isWhitespace(head[command_len])) return null;
@@ -447,4 +460,16 @@ test "help lists the statement tools after the client commands" {
     const text = out.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "\\watch [s]     Run the statement every s seconds") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\\replicas N    Run the statement once per backend") != null);
+}
+
+test "the format is where completion of \\y starts" {
+    try std.testing.expectEqual(@as(?usize, 3), yankFormatStart("\\y ", 3));
+    try std.testing.expectEqual(@as(?usize, 3), yankFormatStart("\\y j", 4));
+    try std.testing.expectEqual(@as(?usize, 5), yankFormatStart("YANK nd", 7));
+    try std.testing.expectEqual(@as(?usize, 9), yankFormatStart("  yank   cs", 11));
+    try std.testing.expectEqual(@as(?usize, null), yankFormatStart("\\y", 2));
+    try std.testing.expectEqual(@as(?usize, null), yankFormatStart("\\Y j", 4));
+    try std.testing.expectEqual(@as(?usize, null), yankFormatStart("yanks j", 7));
+    try std.testing.expectEqual(@as(?usize, null), yankFormatStart("\\y json c", 9));
+    try std.testing.expectEqual(@as(?usize, null), yankFormatStart("select '\\y j", 12));
 }
