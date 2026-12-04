@@ -1841,6 +1841,7 @@ test {
         @import("sql/keywords.zig"),
         @import("sql/lexer.zig"),
         @import("sql/context.zig"),
+        @import("sql/format.zig"),
         @import("sql/lexer_test.zig"),
         @import("sql/parser.zig"),
         @import("sql/semantics.zig"),
