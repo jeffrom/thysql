@@ -93,6 +93,17 @@ pub fn format(allocator: Allocator, sql: []const u8, options: SqlLexer.Options) 
     };
 }
 
+/// The statement formatted for the line editor, followed by `terminator` when there is one, such
+/// as the delimiter or `\G`. After a line comment the terminator goes on a line of its own, so the
+/// comment does not take it in. The result is owned by the caller.
+pub fn editableText(allocator: Allocator, sql: []const u8, options: SqlLexer.Options, terminator: ?[]const u8) Allocator.Error![]u8 {
+    var formatted = try format(allocator, sql, options);
+    defer formatted.deinit(allocator);
+    const end = terminator orelse return allocator.dupe(u8, formatted.text);
+    const separator: []const u8 = if (formatted.ends_in_line_comment) "\n" else "";
+    return std.mem.concat(allocator, u8, &.{ formatted.text, separator, end });
+}
+
 /// A token other than whitespace, and whether whitespace came before it.
 const Item = struct {
     token: Token,
@@ -431,4 +442,19 @@ test "a trailing line comment is reported, so a delimiter can go on the next lin
     var plain = try format(allocator, "select 1 /* note */", .{});
     defer plain.deinit(allocator);
     try std.testing.expect(!plain.ends_in_line_comment);
+}
+
+test "editable text ends with the terminator, on its own line after a line comment" {
+    const allocator = std.testing.allocator;
+    const plain = try editableText(allocator, "select a from t", .{}, null);
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings("select a\nfrom t", plain);
+
+    const ended = try editableText(allocator, "select a from t", .{}, "$$");
+    defer allocator.free(ended);
+    try std.testing.expectEqualStrings("select a\nfrom t$$", ended);
+
+    const commented = try editableText(allocator, "select a from t -- note", .{}, "\\G");
+    defer allocator.free(commented);
+    try std.testing.expectEqualStrings("select a\nfrom t -- note\n\\G", commented);
 }

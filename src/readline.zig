@@ -124,11 +124,13 @@ pub const Session = struct {
     }
 
     /// Reads one line, shown after `prompt`. `pending` is the statement that the line continues,
-    /// which the highlighter reads. Ctrl-C and Ctrl-D come back as outcomes rather than errors.
-    /// The terminal is in raw mode only while the line is being edited, so a query that runs
-    /// afterwards gets the normal terminal settings.
-    pub fn one(self: *Session, prompt: []const u8, pending: *Batch.Scanner) !Outcome {
+    /// which the highlighter reads. The line starts with `initial`, which may hold newlines, and the
+    /// cursor at its end; it is usually empty. Ctrl-C and Ctrl-D come back as outcomes rather than
+    /// errors. The terminal is in raw mode only while the line is being edited, so a query that
+    /// runs afterwards gets the normal terminal settings.
+    pub fn one(self: *Session, prompt: []const u8, pending: *Batch.Scanner, initial: []const u8) !Outcome {
         self.repl.setPrompt(prompt);
+        try self.repl.setNextLine(initial);
         self.scanner = pending;
         self.completion.scanner = pending;
         // The last check was for the statement before this one, so it is not kept.

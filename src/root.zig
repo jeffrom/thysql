@@ -20,6 +20,8 @@ const Readline = @import("readline.zig");
 const Replicas = @import("replicas.zig");
 const replete = @import("replete");
 const SqlCompletion = @import("sql_completion.zig");
+const SqlFormat = @import("sql/format.zig");
+const SqlLexer = @import("sql/lexer.zig");
 const Syntax = @import("syntax.zig").Syntax;
 const SyntaxDisplay = @import("syntax.zig").Display;
 const SqlHighlight = @import("sql_highlight.zig");
@@ -1058,6 +1060,8 @@ const ReplContext = struct {
     client: *Client,
     repl: Repl,
     readline: *Readline.Session,
+    /// What the next line read starts with, as `\f` leaves it. Owned; the read takes it.
+    next_line: ?[]u8 = null,
 };
 
 /// Runs one statement typed at the prompt. Errors are printed, and the REPL keeps going.
@@ -1118,7 +1122,10 @@ fn readOneLine(
     const prompt = try interactivePrompt(context, scanner);
     defer db.allocator.free(prompt);
 
-    const line = switch (try context.readline.one(prompt, context.scanner)) {
+    const initial = context.next_line;
+    context.next_line = null;
+    defer if (initial) |text| db.allocator.free(text);
+    const line = switch (try context.readline.one(prompt, context.scanner, initial orelse "")) {
         .line => |text| text,
         .cancelled => {
             // Ctrl-C drops the whole pending statement, as \c does, so the next prompt is the primary one.
@@ -1212,8 +1219,13 @@ fn takeToolTarget(context: *ReplContext) !?ToolTarget {
         context.scanner.reset();
         return .{ .sql = sql, .terminator = pending.terminator, .pending = true };
     }
-    if (context.last_query.items.len == 0) return null;
-    const last = Batch.parseQueryInput(context.last_query.items);
+    return recallLastQuery(allocator, context.last_query);
+}
+
+/// A copy of the last statement submitted, with its `\G` or `\J`. Null when there is none.
+fn recallLastQuery(allocator: Allocator, last_query: *const std.ArrayList(u8)) !?ToolTarget {
+    if (last_query.items.len == 0) return null;
+    const last = Batch.parseQueryInput(last_query.items);
     return .{ .sql = try allocator.dupe(u8, last.sql), .terminator = last.terminator, .pending = false };
 }
 
@@ -1240,11 +1252,22 @@ fn runTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer
     }
 }
 
-/// `\f`: puts the statement, formatted, in the line editor for the next read.
+/// `\f`: puts the statement, formatted, in the line editor for the next read. Nothing runs until
+/// the user submits it, and Ctrl-C drops it.
 fn formatTool(context: *ReplContext, stdout: *std.Io.Writer, target: *ToolTarget) !void {
-    _ = context;
-    _ = target;
-    try stdout.writeAll("\\f is not available yet.\n");
+    _ = stdout;
+    const allocator = context.db.allocator;
+    const text = try formatToolText(allocator, target, context.scanner.delimiterText(), context.repl.syntax.lexer);
+    if (context.next_line) |old| allocator.free(old);
+    context.next_line = text;
+}
+
+/// The text `\f` puts in the line editor. A recalled statement ends with its `\G` or `\J`, else
+/// with `delimiter`, so Enter alone runs it again. A pending one gets no terminator: the user ends
+/// it as usual, once it is edited.
+fn formatToolText(allocator: Allocator, target: *const ToolTarget, delimiter: []const u8, lexer: SqlLexer.Options) ![]u8 {
+    const terminator: ?[]const u8 = if (target.pending) null else (target.terminator.text() orelse delimiter);
+    return SqlFormat.editableText(allocator, target.sql, lexer, terminator);
 }
 
 /// `\replicas N`: runs the statement once per backend that `attempts` fresh connections reach.
@@ -1654,6 +1677,7 @@ pub fn runREPL(
     // applied here, so a pair starts listening for appearance changes.
     switcher.repl = &context.repl;
     applyTheme(&switcher, &context.repl, theme_choice);
+    defer if (context.next_line) |text| allocator.free(text);
     while (true) {
         const done = try readOneLine(&context, out, stderr, env);
         if (done) {
@@ -1768,6 +1792,38 @@ test "editor initial query prefers pending input over last query" {
 
     try scanner.replacePending(std.testing.allocator, "select 2");
     try std.testing.expectEqualStrings("select 2", editorInitialQuery(&scanner, &last_query));
+}
+
+test "\\f recalls a statement with the active delimiter, or with its \\G" {
+    const allocator = std.testing.allocator;
+    var scanner: Batch.Scanner = .{};
+    defer scanner.deinit(allocator);
+    try scanner.setDelimiter("$$");
+    var last_query: std.ArrayList(u8) = .empty;
+    defer last_query.deinit(allocator);
+
+    try rememberLastQuery(allocator, &last_query, .{ .sql = "select a from t where b = 1", .terminator = .none });
+    var recalled = (try recallLastQuery(allocator, &last_query)).?;
+    defer recalled.deinit(allocator);
+    const text = try formatToolText(allocator, &recalled, scanner.delimiterText(), .{});
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("select a\nfrom t\nwhere b = 1$$", text);
+
+    try rememberLastQuery(allocator, &last_query, .{ .sql = "select a from t", .terminator = .vertical });
+    var vertical = (try recallLastQuery(allocator, &last_query)).?;
+    defer vertical.deinit(allocator);
+    const vertical_text = try formatToolText(allocator, &vertical, scanner.delimiterText(), .{});
+    defer allocator.free(vertical_text);
+    try std.testing.expectEqualStrings("select a\nfrom t\\G", vertical_text);
+}
+
+test "\\f leaves a pending statement without a terminator" {
+    const allocator = std.testing.allocator;
+    var target: ToolTarget = .{ .sql = try allocator.dupe(u8, "select id, name from people where id = 7"), .terminator = .none, .pending = true };
+    defer target.deinit(allocator);
+    const text = try formatToolText(allocator, &target, ";", .{});
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("select id, name\nfrom people\nwhere id = 7", text);
 }
 
 test "detect edit client command" {
