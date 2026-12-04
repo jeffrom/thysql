@@ -17,6 +17,7 @@ const OptionFile = @import("option_file.zig");
 const Password = @import("password.zig");
 const Prompt = @import("prompt.zig");
 const Readline = @import("readline.zig");
+const Replicas = @import("replicas.zig");
 const replete = @import("replete");
 const SqlCompletion = @import("sql_completion.zig");
 const Syntax = @import("syntax.zig").Syntax;
@@ -93,6 +94,8 @@ const ConnectionSwitch = struct {
 
 var sigint_requested = std.atomic.Value(bool).init(false);
 var query_executing = std.atomic.Value(bool).init(false);
+/// Where Ctrl-C goes while `\replicas` samples: its own connections, not the main one.
+var replica_interrupt: Replicas.Interrupt = .{};
 
 /// The password source for `options`, on the heap, since the DB keeps a pointer to it. The caller
 /// primes it, and `ConnectionSwitch.deinit` frees it.
@@ -345,7 +348,11 @@ const QueryInterruptWorker = struct {
     fn run(self: *QueryInterruptWorker) void {
         while (self.running.load(.acquire)) {
             if (sigint_requested.swap(false, .acq_rel) and query_executing.load(.acquire)) {
-                self.db.killRunningQuery() catch {};
+                if (replica_interrupt.isActive()) {
+                    replica_interrupt.request();
+                } else {
+                    self.db.killRunningQuery() catch {};
+                }
             }
             pollSleep();
         }
@@ -1241,13 +1248,93 @@ fn formatTool(context: *ReplContext, stdout: *std.Io.Writer, target: *ToolTarget
 }
 
 /// `\replicas N`: runs the statement once per backend that `attempts` fresh connections reach.
+/// Each attempt has its own connection, so the main session is untouched. Ctrl-C goes to the
+/// sample for the whole run, including while a connection opens.
 fn replicasTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, attempts: u32) !void {
-    _ = context;
-    _ = stderr;
-    _ = query;
-    _ = attempts;
-    try stdout.writeAll("\\replicas is not available yet.\n");
+    const allocator = context.db.allocator;
+    var sample_query: SampleQuery = .{ .context = context, .stderr = stderr, .query = query };
+    var runner: Replicas.Live = .{
+        .main = context.db,
+        .query = .{ .ctx = &sample_query, .runFn = SampleQuery.run },
+        .interrupt = &replica_interrupt,
+    };
+    // Ctrl-C is left to the interrupt worker's thread. On this one it would break a TLS read at
+    // once, before the worker could stop the statement on its backend. This is pthread_sigmask,
+    // because sigprocmask blocks the signal in every thread on macOS.
+    var sigint_set = std.posix.sigemptyset();
+    std.posix.sigaddset(&sigint_set, .INT);
+    var old_mask: std.posix.sigset_t = undefined;
+    _ = std.c.pthread_sigmask(std.posix.SIG.BLOCK, &sigint_set, &old_mask);
+    defer {
+        var unused: std.posix.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(std.posix.SIG.SETMASK, &old_mask, &unused);
+    }
+    replica_interrupt.begin(context.io, allocator, context.db);
+    defer replica_interrupt.end();
+    beginInterruptibleQuery();
+    defer endInterruptibleQuery();
+    _ = try Replicas.sample(allocator, &runner, stdout, attempts);
 }
+
+/// Runs a statement once on a `\replicas` connection and renders it as `executeQuery` does. It does
+/// not reconnect, which could reach another backend, and `\y` does not keep the result, because its
+/// connection closes next.
+const SampleQuery = struct {
+    context: *ReplContext,
+    stderr: *std.Io.Writer,
+    query: Batch.Query,
+
+    fn run(ctx: *anyopaque, db: *Mysql.DB, stdout: *std.Io.Writer) anyerror!bool {
+        const self: *SampleQuery = @ptrCast(@alignCast(ctx));
+        const context = self.context;
+        const sql = self.query.sql;
+        const start = std.Io.Clock.Timestamp.now(context.io, .awake);
+        var exec_result = db.exec(sql) catch |err| switch (err) {
+            Mysql.DBError.ExecError, Mysql.DBError.StoreResultError => {
+                try db.renderLastError(stdout);
+                try context.repl.syntax.explainError(stdout, sql, db.lastErrno(), db.lastErrorMessage(), context.repl.names, diagnosticDisplay(&context.repl));
+                try context.client.afterStatement(db, stdout, 0, db.lastErrno());
+                return false;
+            },
+            else => return err,
+        };
+
+        const format = replFormat(context.options, self.query);
+        const render_options: Mysql.RenderOptions = .{
+            .allocator = db.allocator,
+            .column_names = context.options.showColumnNames(format),
+            .raw = context.options.raw,
+            .stderr = self.stderr,
+            .pretty = format == .json,
+        };
+        var warnings: u32 = 0;
+        while (true) {
+            const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(context.io, .awake)).raw.nanoseconds;
+            switch (exec_result) {
+                .result => |result| {
+                    defer Mysql.freeResult(result);
+                    warnings = db.warningCount();
+                    try renderResult(context.client, &context.repl, sql, result, format, render_options, self.stderr, elapsed_ns, warnings);
+                },
+                .ok => |ok| {
+                    warnings = ok.warnings;
+                    try Mysql.render_ok_timed(stdout, ok, elapsed_ns);
+                },
+            }
+            exec_result = (db.nextResult() catch |err| switch (err) {
+                Mysql.DBError.ExecError, Mysql.DBError.StoreResultError => {
+                    const error_code = db.lastErrno();
+                    try db.renderLastError(stdout);
+                    try context.client.afterStatement(db, stdout, warnings, error_code);
+                    return false;
+                },
+                else => return err,
+            }) orelse break;
+        }
+        try context.client.afterStatement(db, stdout, warnings, 0);
+        return true;
+    }
+};
 
 /// `\watch [seconds]`: runs the statement now and again `interval_ns` after each run ends, and
 /// prints the result whenever it changes.
