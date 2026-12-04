@@ -219,6 +219,29 @@ pub const DB = struct {
         };
     }
 
+    /// Opens a second, separately owned connection with this one's settings and current database,
+    /// through the same password source, so an auth command runs again for it. This connection is
+    /// left alone: its session, transaction, and connection ID do not change. As with `open`, a
+    /// failed connect leaves its error in `failure`. The caller closes the DB that it returns.
+    pub fn openSibling(self: *const DB, failure: *ConnectFailure) !DB {
+        var locked = self.locked;
+        locked.insert(.database);
+        return open(self.allocator, .{
+            .host = self.base.host,
+            .user = self.base.user,
+            .password = self.password,
+            .password_provider = self.password_provider,
+            .database = self.database,
+            .port = self.base.port,
+            .socket = self.base.socket,
+            .protocol = self.base.protocol,
+            .tls = self.base.tls,
+            .connect_timeout = self.connect_timeout,
+            .locked = locked,
+            .auth_command = self.auth_command,
+        }, failure);
+    }
+
     pub fn close(self: *DB) void {
         C.mysql_close(self.conn);
         self.allocator.free(self.host);
@@ -431,6 +454,12 @@ pub const DB = struct {
         if (C.mysql_real_query(killer, command.ptr, command.len) != 0) {
             return error.ExecError;
         }
+    }
+
+    /// Shuts the connection's socket from another thread, so a statement waiting on it fails at
+    /// once with a lost connection. The server may still finish the statement. Close the DB after.
+    pub fn cancel(self: *DB) void {
+        _ = C.mariadb_cancel(self.conn);
     }
 
     pub fn serverName(self: *DB) []const u8 {
