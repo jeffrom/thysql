@@ -94,14 +94,14 @@ pub fn format(allocator: Allocator, sql: []const u8, options: SqlLexer.Options) 
 }
 
 /// The statement formatted for the line editor, followed by `terminator` when there is one, such
-/// as the delimiter or `\G`. After a line comment the terminator goes on a line of its own, so the
-/// comment does not take it in. The result is owned by the caller.
+/// as the delimiter or `\G`. After a line comment the text goes on to a new line, so the comment
+/// does not take in the terminator, or what the user types at the end. The result is owned by the
+/// caller.
 pub fn editableText(allocator: Allocator, sql: []const u8, options: SqlLexer.Options, terminator: ?[]const u8) Allocator.Error![]u8 {
     var formatted = try format(allocator, sql, options);
     defer formatted.deinit(allocator);
-    const end = terminator orelse return allocator.dupe(u8, formatted.text);
     const separator: []const u8 = if (formatted.ends_in_line_comment) "\n" else "";
-    return std.mem.concat(allocator, u8, &.{ formatted.text, separator, end });
+    return std.mem.concat(allocator, u8, &.{ formatted.text, separator, terminator orelse "" });
 }
 
 /// A token other than whitespace, and whether whitespace came before it.
@@ -444,7 +444,7 @@ test "a trailing line comment is reported, so a delimiter can go on the next lin
     try std.testing.expect(!plain.ends_in_line_comment);
 }
 
-test "editable text ends with the terminator, on its own line after a line comment" {
+test "editable text ends with the terminator, and a line comment with a new line" {
     const allocator = std.testing.allocator;
     const plain = try editableText(allocator, "select a from t", .{}, null);
     defer allocator.free(plain);
@@ -457,4 +457,8 @@ test "editable text ends with the terminator, on its own line after a line comme
     const commented = try editableText(allocator, "select a from t -- note", .{}, "\\G");
     defer allocator.free(commented);
     try std.testing.expectEqualStrings("select a\nfrom t -- note\n\\G", commented);
+
+    const open = try editableText(allocator, "select a from t -- note", .{}, null);
+    defer allocator.free(open);
+    try std.testing.expectEqualStrings("select a\nfrom t -- note\n", open);
 }
