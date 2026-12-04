@@ -142,6 +142,83 @@ fn parseShort(text: []const u8, body: []const u8) ?Command {
     return null;
 }
 
+/// A statement tool: a backslash command that acts on the pending statement, or on the last one
+/// submitted when nothing is pending. The interactive client reads these only from a whole line
+/// at its main or continuation prompt, so they have no word form and never reach batch input.
+pub const Tool = union(enum) {
+    /// `\f`: put the statement, formatted, in the line editor.
+    format,
+    /// `\replicas N`: open N fresh connections and run the statement once per backend reached.
+    replicas: u32,
+    /// `\watch [seconds]`: run the statement, then again each interval, printing changed results.
+    /// The interval is in nanoseconds.
+    watch: u64,
+};
+
+pub const ToolParse = union(enum) {
+    tool: Tool,
+    /// The line names a tool, but its argument is wrong. The text is the message to print.
+    invalid: []const u8,
+};
+
+pub const default_watch_ns: u64 = 2 * std.time.ns_per_s;
+/// The longest `\watch` interval: one day.
+pub const max_watch_ns: u64 = 24 * 60 * 60 * std.time.ns_per_s;
+
+const replicas_usage = "\\replicas takes a positive whole number of connection attempts, as in \\replicas 5.\n";
+const watch_usage = "\\watch takes a positive number of seconds, up to a day, as in \\watch 2 or \\watch 0.5.\n";
+const format_usage = "\\f takes no argument.\n";
+
+/// Returns the statement tool that `line` holds, or null when it holds something else. The name is
+/// case-sensitive and must be followed by whitespace or the end. A trailing `;` is ignored, as `parse`
+/// ignores it.
+pub fn parseTool(line: []const u8) ?ToolParse {
+    var text = std.mem.trim(u8, line, whitespace);
+    if (text.len > 0 and text[text.len - 1] == ';') {
+        text = std.mem.trimEnd(u8, text[0 .. text.len - 1], whitespace);
+    }
+    if (text.len < 2 or text[0] != '\\') return null;
+    const split = std.mem.indexOfAny(u8, text, whitespace) orelse text.len;
+    const name = text[1..split];
+    const arg = std.mem.trim(u8, text[split..], whitespace);
+    if (std.mem.eql(u8, name, "f")) {
+        if (arg.len > 0) return .{ .invalid = format_usage };
+        return .{ .tool = .format };
+    }
+    if (std.mem.eql(u8, name, "replicas")) {
+        const count = std.fmt.parseInt(u32, arg, 10) catch return .{ .invalid = replicas_usage };
+        if (count == 0 or arg[0] == '+') return .{ .invalid = replicas_usage };
+        return .{ .tool = .{ .replicas = count } };
+    }
+    if (std.mem.eql(u8, name, "watch")) {
+        if (arg.len == 0) return .{ .tool = .{ .watch = default_watch_ns } };
+        const interval = parseSeconds(arg) orelse return .{ .invalid = watch_usage };
+        return .{ .tool = .{ .watch = interval } };
+    }
+    return null;
+}
+
+/// Seconds written as digits with at most one `.`, such as `2`, `0.5` or `.25`, in nanoseconds.
+/// Null when the text is not such a number, or when it is zero or longer than `max_watch_ns`.
+fn parseSeconds(text: []const u8) ?u64 {
+    var digits: usize = 0;
+    var dots: usize = 0;
+    for (text) |byte| {
+        if (std.ascii.isDigit(byte)) {
+            digits += 1;
+        } else if (byte == '.') {
+            dots += 1;
+        } else {
+            return null;
+        }
+    }
+    if (digits == 0 or dots > 1) return null;
+    const seconds = std.fmt.parseFloat(f64, text) catch return null;
+    const ns = seconds * @as(f64, @floatFromInt(std.time.ns_per_s));
+    if (!(ns >= 1) or ns > @as(f64, @floatFromInt(max_watch_ns))) return null;
+    return @intFromFloat(ns);
+}
+
 /// Where the connection name starts when `line` is `\C name` or `connection name`, with any case for
 /// the word, and the cursor is in the name. Null otherwise. The name is the text from there to `cursor`,
 /// and it has no whitespace in it. Only a line that starts with the command counts.
@@ -192,11 +269,22 @@ pub const help_items = [_]struct { name: []const u8, char: u8, doc: []const u8 }
     .{ .name = "yank", .char = 'y', .doc = "Copy the last result set to the clipboard. Optional format argument." },
 };
 
-/// Prints the list for `help`, in the format of mysql.cc's com_help.
+/// Lines for the statement tools in `help`, after mysql.cc's list. `name` is what follows the backslash.
+pub const tool_help_items = [_]struct { name: []const u8, usage: []const u8, doc: []const u8 }{
+    .{ .name = "f", .usage = "\\f", .doc = "Put the statement, formatted, in the line editor to change and run." },
+    .{ .name = "replicas", .usage = "\\replicas N", .doc = "Run the statement once per backend that N fresh connections reach." },
+    .{ .name = "watch", .usage = "\\watch [s]", .doc = "Run the statement every s seconds (default 2) and print each change." },
+};
+
+/// Prints the list for `help`, in the format of mysql.cc's com_help, then the statement tools.
 pub fn renderHelp(out: *std.Io.Writer) !void {
     try out.print("List of all client commands:\n", .{});
     for (help_items) |item| {
         try out.print("{s: <11}(\\{c}) {s}\n", .{ item.name, item.char, item.doc });
+    }
+    try out.print("\nStatement tools, on their own line. They use the pending statement, else the last one:\n", .{});
+    for (tool_help_items) |item| {
+        try out.print("{s: <15}{s}\n", .{ item.usage, item.doc });
     }
 }
 
@@ -324,4 +412,39 @@ test "yank takes an optional format in both forms" {
     try std.testing.expectEqual(Kind.yank, word_form.kind);
     try std.testing.expectEqualStrings("json", word_form.arg);
     try std.testing.expectEqual(@as(?Command, null), parse("\\yank"));
+}
+
+test "statement tools parse with their arguments" {
+    try std.testing.expectEqual(Tool.format, parseTool("\\f").?.tool);
+    try std.testing.expectEqual(Tool.format, parseTool("  \\f ;").?.tool);
+    try std.testing.expectEqual(@as(u32, 5), parseTool("\\replicas 5").?.tool.replicas);
+    try std.testing.expectEqual(default_watch_ns, parseTool("\\watch").?.tool.watch);
+    try std.testing.expectEqual(@as(u64, 500 * std.time.ns_per_ms), parseTool("\\watch 0.5").?.tool.watch);
+    try std.testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), parseTool("\\watch .25;").?.tool.watch);
+    try std.testing.expectEqual(@as(u64, 2 * std.time.ns_per_s), parseTool("\\watch 2.").?.tool.watch);
+}
+
+test "statement tools reject bad arguments with a message" {
+    for ([_][]const u8{ "\\replicas", "\\replicas 0", "\\replicas -1", "\\replicas +2", "\\replicas 1.5", "\\replicas two", "\\replicas 2 3" }) |line| {
+        try std.testing.expectEqualStrings(replicas_usage, parseTool(line).?.invalid);
+    }
+    for ([_][]const u8{ "\\watch 0", "\\watch -1", "\\watch 1e3", "\\watch inf", "\\watch nan", "\\watch .", "\\watch 1.2.3", "\\watch 86401", "\\watch 2 3" }) |line| {
+        try std.testing.expectEqualStrings(watch_usage, parseTool(line).?.invalid);
+    }
+    try std.testing.expectEqualStrings(format_usage, parseTool("\\f now").?.invalid);
+}
+
+test "other lines are not statement tools" {
+    for ([_][]const u8{ "\\w", "\\W", "\\fx", "\\watcher", "\\Watch", "\\REPLICAS 2", "watch 2", "select '\\watch'", "\\", "" }) |line| {
+        try std.testing.expectEqual(@as(?ToolParse, null), parseTool(line));
+    }
+}
+
+test "help lists the statement tools after the client commands" {
+    var buffer: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try renderHelp(&out);
+    const text = out.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, text, "\\watch [s]     Run the statement every s seconds") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\\replicas N    Run the statement once per backend") != null);
 }

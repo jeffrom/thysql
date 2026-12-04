@@ -756,6 +756,10 @@ fn offerClientCommands(offers: *Offers) std.mem.Allocator.Error!void {
         const shown = try std.fmt.allocPrint(offers.scratch, "\\{c}  {s}", .{ item.char, item.name });
         try offers.candidates.addCandidate(.{ .text = letter, .display = shown, .kind = .other, .space = false });
     }
+    for (ClientCommand.tool_help_items) |item| {
+        if (!std.mem.startsWith(u8, item.name, offers.prefix)) continue;
+        try offers.candidates.addCandidate(.{ .text = item.name, .display = item.usage, .kind = .other, .space = false });
+    }
 }
 
 fn isSqlWordByte(byte: u8) bool {

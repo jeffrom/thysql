@@ -1138,6 +1138,20 @@ fn readOneLine(
         return false;
     }
 
+    // A statement tool on its own line acts on the pending statement, else the last one. Inside a
+    // quoted literal or a block comment the line belongs to the SQL.
+    switch (scanner.promptKind()) {
+        .main, .continuation => if (ClientCommand.parseTool(line)) |parsed| {
+            switch (parsed) {
+                .invalid => |message| try stdout.writeAll(message),
+                .tool => |tool| try runTool(context, stdout, stderr, tool),
+            }
+            try stdout.flush();
+            return false;
+        },
+        else => {},
+    }
+
     // A client command at the start of a line runs at once, without a delimiter, as in mysql.cc.
     if (scanner.atStatementStart() and std.mem.indexOf(u8, line, scanner.delimiterText()) == null) {
         if (ClientCommand.parse(line)) |command| {
@@ -1163,6 +1177,86 @@ fn readOneLine(
     };
     try stdout.flush();
     return false;
+}
+
+/// The statement a tool acts on: the pending one, else the last one submitted. `sql` is owned.
+const ToolTarget = struct {
+    sql: []u8,
+    terminator: Batch.Terminator,
+    /// True when the statement was pending. It has been taken out of the scanner.
+    pending: bool,
+
+    fn query(self: *const ToolTarget) Batch.Query {
+        return .{ .sql = self.sql, .terminator = self.terminator };
+    }
+
+    fn deinit(self: *ToolTarget, allocator: Allocator) void {
+        allocator.free(self.sql);
+    }
+};
+
+/// Takes the pending statement out of the scanner, so it is used exactly once, or copies the last
+/// statement submitted, which keeps its `\G` or `\J`. Null when there is neither.
+fn takeToolTarget(context: *ReplContext) !?ToolTarget {
+    const allocator = context.db.allocator;
+    const pending = context.scanner.pendingQuery();
+    if (pending.sql.len != 0) {
+        const sql = try allocator.dupe(u8, pending.sql);
+        context.scanner.reset();
+        return .{ .sql = sql, .terminator = pending.terminator, .pending = true };
+    }
+    if (context.last_query.items.len == 0) return null;
+    const last = Batch.parseQueryInput(context.last_query.items);
+    return .{ .sql = try allocator.dupe(u8, last.sql), .terminator = last.terminator, .pending = false };
+}
+
+/// Runs a statement tool typed at the prompt. A pending statement that the tool runs becomes the
+/// last statement and goes into the history, as one ended with the delimiter does.
+fn runTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, tool: ClientCommand.Tool) !void {
+    const allocator = context.db.allocator;
+    var target = (try takeToolTarget(context)) orelse {
+        try stdout.writeAll(switch (tool) {
+            .format => "No statement to format. Type one first.\n",
+            .replicas, .watch => "No statement to run. Type one first.\n",
+        });
+        return;
+    };
+    defer target.deinit(allocator);
+    if (target.pending and tool != .format) {
+        try rememberLastQuery(allocator, context.last_query, target.query());
+        try addQueryToHistory(allocator, target.query(), context.scanner.delimiterText(), context.readline, context.repl.history_ignore);
+    }
+    switch (tool) {
+        .format => try formatTool(context, stdout, &target),
+        .replicas => |attempts| try replicasTool(context, stdout, stderr, target.query(), attempts),
+        .watch => |interval_ns| try watchTool(context, stdout, stderr, target.query(), interval_ns),
+    }
+}
+
+/// `\f`: puts the statement, formatted, in the line editor for the next read.
+fn formatTool(context: *ReplContext, stdout: *std.Io.Writer, target: *ToolTarget) !void {
+    _ = context;
+    _ = target;
+    try stdout.writeAll("\\f is not available yet.\n");
+}
+
+/// `\replicas N`: runs the statement once per backend that `attempts` fresh connections reach.
+fn replicasTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, attempts: u32) !void {
+    _ = context;
+    _ = stderr;
+    _ = query;
+    _ = attempts;
+    try stdout.writeAll("\\replicas is not available yet.\n");
+}
+
+/// `\watch [seconds]`: runs the statement now and again `interval_ns` after each run ends, and
+/// prints the result whenever it changes.
+fn watchTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, interval_ns: u64) !void {
+    _ = context;
+    _ = stderr;
+    _ = query;
+    _ = interval_ns;
+    try stdout.writeAll("\\watch is not available yet.\n");
 }
 
 const BatchContext = struct {
