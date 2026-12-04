@@ -1749,6 +1749,7 @@ test {
         @import("password.zig"),
         @import("prompt.zig"),
         @import("readline.zig"),
+        @import("replicas.zig"),
         @import("result_value.zig"),
         @import("sql/keywords.zig"),
         @import("sql/lexer.zig"),
