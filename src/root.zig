@@ -27,6 +27,7 @@ const SyntaxDisplay = @import("syntax.zig").Display;
 const SqlHighlight = @import("sql_highlight.zig");
 const Theme = @import("theme.zig");
 const ConfigFile = @import("config_file.zig");
+const Watch = @import("watch.zig");
 pub const Unicode = @import("unicode.zig");
 
 /// Settings and state that only the interactive client has. Batch input runs without
@@ -312,6 +313,7 @@ fn writeVersion(out: *std.Io.Writer, version: []const u8, commit: []const u8, cl
 }
 
 fn handleSigint(_: std.posix.SIG) callconv(.c) void {
+    Watch.noteSigint();
     if (query_executing.load(.monotonic)) {
         sigint_requested.store(true, .release);
     }
@@ -1362,12 +1364,91 @@ const SampleQuery = struct {
 /// `\watch [seconds]`: runs the statement now and again `interval_ns` after each run ends, and
 /// prints the result whenever it changes.
 fn watchTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, interval_ns: u64) !void {
-    _ = context;
-    _ = stderr;
-    _ = query;
-    _ = interval_ns;
-    try stdout.writeAll("\\watch is not available yet.\n");
+    var runner: WatchRunner = .{ .context = context, .stdout = stdout, .stderr = stderr, .query = query };
+    defer runner.discard();
+    Watch.begin();
+    defer Watch.end();
+    try Watch.run(&runner, interval_ns);
 }
+
+/// Runs `\watch` polls on the session, for `Watch.run`. A poll that fails prints its error as a
+/// statement does, and a lost connection is reconnected, without running the statement again, so
+/// the prompt that follows works.
+const WatchRunner = struct {
+    context: *ReplContext,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    query: Batch.Query,
+    poll_results: Watch.Poll = .{},
+    elapsed_ns: i96 = 0,
+
+    pub fn poll(self: *WatchRunner) !?u64 {
+        const db = self.context.db;
+        const start = std.Io.Clock.Timestamp.now(self.context.io, .awake);
+        beginInterruptibleQuery();
+        defer endInterruptibleQuery();
+        self.poll_results.collect(db.allocator, db, self.query.sql) catch |err| switch (err) {
+            Mysql.DBError.ExecError, Mysql.DBError.StoreResultError => {
+                try self.fail();
+                return null;
+            },
+            else => return err,
+        };
+        self.elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(self.context.io, .awake)).raw.nanoseconds;
+        return self.poll_results.fingerprint();
+    }
+
+    fn fail(self: *WatchRunner) !void {
+        const db = self.context.db;
+        const error_code = db.lastErrno();
+        try db.renderLastError(self.stdout);
+        try self.context.repl.syntax.explainError(self.stdout, self.query.sql, error_code, db.lastErrorMessage(), self.context.repl.names, diagnosticDisplay(&self.context.repl));
+        try self.context.client.afterStatement(db, self.stdout, 0, error_code);
+        // As after a typed statement, but the statement does not run again: the watch has ended.
+        if (canRefreshAuth(db, &self.context.repl)) {
+            _ = try refreshAuthSession(db, self.stdout, &self.context.repl);
+        } else if (canReconnect(db, &self.context.repl)) {
+            _ = try reconnectSession(db, self.stdout, &self.context.repl);
+        }
+    }
+
+    /// Renders the poll as `executeQuery` renders a statement, in the statement's format.
+    pub fn show(self: *WatchRunner) !void {
+        const client = self.context.client;
+        const db = self.context.db;
+        const format = replFormat(self.context.options, self.query);
+        const render_options: Mysql.RenderOptions = .{
+            .allocator = db.allocator,
+            .column_names = self.context.options.showColumnNames(format),
+            .raw = self.context.options.raw,
+            .stderr = self.stderr,
+            .pretty = format == .json,
+        };
+        for (self.poll_results.items.items) |*item| switch (item.*) {
+            .result => |*stored| {
+                const result = stored.result.?;
+                // `yank` keeps the last result set shown, which then belongs to the client.
+                if (client.keepResult(result)) stored.result = null;
+                try renderResult(client, &self.context.repl, self.query.sql, result, format, render_options, self.stderr, self.elapsed_ns, stored.warnings);
+            },
+            .ok => |ok| try Mysql.render_ok_timed(self.stdout, ok, self.elapsed_ns),
+        };
+        try client.afterStatement(db, self.stdout, self.poll_results.lastWarnings(), 0);
+        try self.stdout.flush();
+    }
+
+    pub fn discard(self: *WatchRunner) void {
+        self.poll_results.deinit(self.context.db.allocator);
+    }
+
+    pub fn interrupted(_: *WatchRunner) bool {
+        return Watch.interrupted();
+    }
+
+    pub fn wait(self: *WatchRunner, interval_ns: u64) bool {
+        return Watch.wait(self.context.io, interval_ns);
+    }
+};
 
 const BatchContext = struct {
     db: *Mysql.DB,
