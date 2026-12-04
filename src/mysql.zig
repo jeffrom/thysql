@@ -893,6 +893,27 @@ pub fn countFieldBytes(result: Result) u64 {
     return total;
 }
 
+/// Passes a stored result's columns and every field of every row to `sink`, which has
+/// `columns(count)`, `column(name, type)`, `row()` and `field(value)`. A NULL field comes as
+/// null, so it differs from an empty string, and each field comes whole, however wide. The
+/// cursor is back on the first row afterwards, so the result can still be rendered.
+pub fn visitResult(result: Result, sink: anytype) void {
+    const fields = resultFields(result);
+    sink.columns(fields.len);
+    for (fields) |field| {
+        sink.column(field.name[0..field.name_length], @intCast(field.type));
+    }
+    rewindResult(result);
+    while (C.mysql_fetch_row(result)) |row| {
+        const lengths = C.mysql_fetch_lengths(result);
+        sink.row();
+        for (0..fields.len) |index| {
+            sink.field(if (row[index] == null) null else row[index][0..lengths[index]]);
+        }
+    }
+    rewindResult(result);
+}
+
 /// Frees a row from `DB.firstRowCopy`.
 pub fn freeRowCopy(allocator: Allocator, values: []?[]u8) void {
     for (values) |value| {
@@ -2812,6 +2833,54 @@ test "render table caps very wide values" {
     try writer.writer.print("+\n", .{});
 
     try expectRendered(&result, writer.written());
+}
+
+/// The `\watch` fingerprint of a fixture result set.
+fn watchFingerprint(result: *C.struct_st_mysql_res) u64 {
+    var hash: @import("watch.zig").Fingerprint = .{};
+    visitResult(result, &hash);
+    return hash.final();
+}
+
+test "visitResult fingerprints whole fields past the display width and rewinds" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlField("v", 0, C.MYSQL_TYPE_VAR_STRING),
+    };
+    var long_value: [maxTableColumnDisplayWidth + 8]u8 = @splat('a');
+    var row_storage: MysqlRowStorageLarge = undefined;
+    initMysqlRowStorageLarge(&row_storage, &long_value);
+    var row = mysqlRow(&row_storage, null);
+    var data = mysqlData(&row, 1, fields.len);
+    var result = mysqlResult(&fields, &data, &row_storage.lengths);
+    const before = watchFingerprint(&result);
+    try std.testing.expectEqual(before, watchFingerprint(&result));
+
+    // The table shows only the first maxTableColumnDisplayWidth bytes. The change is after them.
+    long_value[maxTableColumnDisplayWidth + 4] = 'b';
+    initMysqlRowStorageLarge(&row_storage, &long_value);
+    try std.testing.expect(before != watchFingerprint(&result));
+
+    // The cursor is back on the first row, so the result still renders.
+    try std.testing.expect(C.mysql_fetch_row(&result) != null);
+}
+
+test "visitResult fingerprints NULL apart from an empty string, and the column names" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlField("v", 4, C.MYSQL_TYPE_VAR_STRING),
+    };
+    var row_storage: MysqlRowStorage1 = undefined;
+    initMysqlRowStorage1(&row_storage, null);
+    var row = mysqlRow(&row_storage, null);
+    var data = mysqlData(&row, 1, fields.len);
+    var result = mysqlResult(&fields, &data, &row_storage.lengths);
+    const with_null = watchFingerprint(&result);
+
+    initMysqlRowStorage1(&row_storage, "");
+    const with_empty = watchFingerprint(&result);
+    try std.testing.expect(with_null != with_empty);
+
+    fields[0] = mysqlField("w", 4, C.MYSQL_TYPE_VAR_STRING);
+    try std.testing.expect(with_empty != watchFingerprint(&result));
 }
 
 test "render accented table using display width" {

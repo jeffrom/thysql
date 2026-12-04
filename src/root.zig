@@ -1910,6 +1910,7 @@ test {
         @import("syntax.zig"),
         @import("theme.zig"),
         @import("unicode.zig"),
+        @import("watch.zig"),
     };
 }
 
