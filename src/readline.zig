@@ -1015,12 +1015,12 @@ test "the name after \\C starts at the name, and no SQL is offered there" {
     try std.testing.expectEqual(@as(usize, 0), candidates.list.items.len);
 }
 
-/// The texts that completing `line` offers, with the cursor at its end, and where they start.
-fn yankOffers(line: []const u8, scanner: ?*Batch.Scanner, out: *std.ArrayList([]const u8)) !usize {
+/// Copies the offered texts into `out` using the caller's arena and returns where they start.
+fn yankOffers(arena: std.mem.Allocator, line: []const u8, scanner: ?*Batch.Scanner, out: *std.ArrayList([]const u8)) !usize {
     const allocator = std.testing.allocator;
     var names = SqlCompletion.Names.init(allocator);
     defer names.deinit();
-    try names.addTable("app", "json_docs");
+    try names.addTable("app", "ndjson_docs");
     try names.setDatabase("app");
     var completion = testCompletion(allocator, &names);
     defer completion.scratch.deinit();
@@ -1029,62 +1029,63 @@ fn yankOffers(line: []const u8, scanner: ?*Batch.Scanner, out: *std.ArrayList([]
     var candidates: replete.Candidates = .{ .gpa = allocator };
     defer candidates.deinit();
     const start = try completeLine(&completion, line, &candidates);
-    for (candidates.list.items) |candidate| try out.append(allocator, candidate.text);
+    for (candidates.list.items) |candidate| try out.append(arena, try arena.dupe(u8, candidate.text));
     return start;
 }
 
 test "the format after \\y or yank is completed from the result formats" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     var offered: std.ArrayList([]const u8) = .empty;
-    defer offered.deinit(allocator);
 
-    try std.testing.expectEqual(@as(usize, 3), try yankOffers("\\y ", null, &offered));
+    try std.testing.expectEqual(@as(usize, 3), try yankOffers(arena.allocator(), "\\y ", null, &offered));
     try std.testing.expectEqual(@as(usize, 6), offered.items.len);
     for ([_][]const u8{ "table", "tab", "vertical", "json", "ndjson", "csv" }, offered.items) |want, got| {
         try std.testing.expectEqualStrings(want, got);
     }
 
     offered.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 3), try yankOffers("\\y j", null, &offered));
+    try std.testing.expectEqual(@as(usize, 3), try yankOffers(arena.allocator(), "\\y j", null, &offered));
     try std.testing.expectEqual(@as(usize, 1), offered.items.len);
     try std.testing.expectEqualStrings("json", offered.items[0]);
 
     offered.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 5), try yankOffers("YANK nd", null, &offered));
+    try std.testing.expectEqual(@as(usize, 5), try yankOffers(arena.allocator(), "YANK nd", null, &offered));
     try std.testing.expectEqual(@as(usize, 1), offered.items.len);
     try std.testing.expectEqualStrings("ndjson", offered.items[0]);
 
     // A format typed in capitals is completed to its lowercase name.
     offered.clearRetainingCapacity();
-    _ = try yankOffers("\\y CS", null, &offered);
+    _ = try yankOffers(arena.allocator(), "\\y CS", null, &offered);
     try std.testing.expectEqual(@as(usize, 1), offered.items.len);
     try std.testing.expectEqualStrings("csv", offered.items[0]);
 
     offered.clearRetainingCapacity();
-    _ = try yankOffers("\\y ta", null, &offered);
+    _ = try yankOffers(arena.allocator(), "\\y ta", null, &offered);
     try std.testing.expectEqual(@as(usize, 2), offered.items.len);
     try std.testing.expectEqualStrings("table", offered.items[0]);
     try std.testing.expectEqualStrings("tab", offered.items[1]);
 }
 
 test "a format that matches nothing offers nothing, not SQL" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     var offered: std.ArrayList([]const u8) = .empty;
-    defer offered.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 3), try yankOffers("\\y xml", null, &offered));
+    try std.testing.expectEqual(@as(usize, 3), try yankOffers(arena.allocator(), "\\y xml", null, &offered));
     try std.testing.expectEqual(@as(usize, 0), offered.items.len);
 }
 
 test "\\y inside SQL, a second argument, or a pending statement is not a format" {
     const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     var offered: std.ArrayList([]const u8) = .empty;
-    defer offered.deinit(allocator);
 
-    _ = try yankOffers("select '\\y j", null, &offered);
+    _ = try yankOffers(arena.allocator(), "select '\\y j", null, &offered);
     try std.testing.expectEqual(@as(usize, 0), offered.items.len);
 
     // The second word is not the format, so the formats are not offered there.
-    _ = try yankOffers("\\y json c", null, &offered);
+    _ = try yankOffers(arena.allocator(), "\\y json c", null, &offered);
     for (offered.items) |text| try std.testing.expect(!std.mem.eql(u8, text, "csv"));
 
     // A line that continues a statement is SQL: the table is offered, not the format.
@@ -1092,8 +1093,9 @@ test "\\y inside SQL, a second argument, or a pending statement is not a format"
     defer scanner.deinit(allocator);
     for ("select * from\n") |byte| _ = try scanner.feed(allocator, byte);
     offered.clearRetainingCapacity();
-    _ = try yankOffers("yank json", &scanner, &offered);
-    for (offered.items) |text| try std.testing.expect(!std.mem.eql(u8, text, "json"));
+    _ = try yankOffers(arena.allocator(), "yank ndjson", &scanner, &offered);
+    try std.testing.expectEqual(@as(usize, 1), offered.items.len);
+    try std.testing.expectEqualStrings("ndjson_docs", offered.items[0]);
 }
 
 test "inside a string nothing is offered" {

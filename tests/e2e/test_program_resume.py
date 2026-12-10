@@ -51,10 +51,14 @@ class ProgramResumeTests(E2ETestCase):
             return ["--no-defaults", "--socket=" + socket_path, "--user=root", "--no-password", "--database=" + database]
         return [*server.connect_args(ROOT_USER), "--skip-ssl", database]
 
-    def start(self, server, database=TEST_DB, *, token=True, extra=(), env=None):
-        run_env = {"MYSQL_PWD": ROOT_PASSWORD} if not os.environ.get("THYSQL_RESUME_TEST_SOCKET") else {}
+    def connect_env(self, *, token=True):
+        run_env = {} if os.environ.get("THYSQL_RESUME_TEST_SOCKET") else harness.password_env(ROOT_USER)
         if token:
             run_env["OSC7577_TOKEN"] = TOKEN
+        return run_env
+
+    def start(self, server, database=TEST_DB, *, token=True, extra=(), env=None):
+        run_env = self.connect_env(token=token)
         run_env.update(env or {})
         return self.interactive([*self.connect_args(server, database), *extra], env=run_env)
 
@@ -179,7 +183,7 @@ class ProgramResumeTests(E2ETestCase):
                 plain.send("quit" + ENTER)
                 plain.wait_exit()
 
-                batch = run_thysql([*self.connect_args(server), "--execute=SELECT 1"], env={"OSC7577_TOKEN": TOKEN})
+                batch = run_thysql([*self.connect_args(server), "--execute=SELECT 1"], env=self.connect_env())
                 self.assertEqual(batch.returncode, 0, batch.stdout + batch.stderr)
                 self.assertNotIn(b"\x1b]7577;", batch.stdout_bytes)
                 self.assertNotIn("\x1b]7577;", batch.stderr)
@@ -192,7 +196,7 @@ class ProgramResumeTests(E2ETestCase):
                             [harness.BINARY, *self.connect_args(server)],
                             stdin=input_fd, stdout=output, stderr=input_fd,
                             cwd=self.home,
-                            env=harness.base_env(self.home, {"MYSQL_PWD": ROOT_PASSWORD, "OSC7577_TOKEN": TOKEN}),
+                            env=harness.base_env(self.home, self.connect_env()),
                         )
                         try:
                             deadline = time.monotonic() + 10
