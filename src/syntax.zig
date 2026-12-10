@@ -16,6 +16,7 @@ const SqlLexer = @import("sql/lexer.zig");
 const Semantics = @import("sql/semantics.zig");
 const ServerError = @import("server_error.zig");
 const Diagnostic = @import("diagnostic.zig");
+const SqlFormat = @import("sql/format.zig");
 const Names = @import("sql_completion.zig").Names;
 const Plan = @import("plan.zig");
 const PlanLabels = @import("plan_labels.zig");
@@ -214,8 +215,9 @@ pub const Syntax = struct {
     /// Explains the server's error for `sql` under its message: the lines of the statement that the
     /// error is about, with labels on the places it relates, such as the column that is ambiguous
     /// and the tables that both have it, and hints. `names` are the server's names, for "did you
-    /// mean" hints. Nothing is printed when the parser is off, or the error is not one that is
-    /// explained (see server_error.zig), because the server's message is enough then.
+    /// mean" hints. A statement wider than the terminal is shown formatted (see `diagnosticSource`).
+    /// Nothing is printed when the parser is off, or the error is not one that is explained (see
+    /// server_error.zig), because the server's message is enough then.
     pub fn explainError(self: *Syntax, out: *std.Io.Writer, sql: []const u8, errno: u32, message: []const u8, names: ?*const Names, display: Display) !void {
         const handle = self.parser() orelse return;
         var tree = try handle.parse(sql);
@@ -233,8 +235,8 @@ pub const Syntax = struct {
             .analysis = &analysis,
             .names = names,
         })) orelse return;
-        const source = try displaySource(arena.allocator(), &tree, sql, display.width);
-        try Diagnostic.renderSnippet(out, source, "query", diagnostic, .{ .color = display.color });
+        const shown = try diagnosticSource(arena.allocator(), &tree, sql, self.lexer, display.width, diagnostic);
+        try Diagnostic.renderSnippet(out, shown.source, "query", shown.diagnostic, .{ .color = display.color });
     }
 
     /// True when `sql` may be an EXPLAIN statement, whose result `annotatePlan` can draw. A cheap
@@ -285,15 +287,60 @@ pub const Display = struct {
 /// Room that the gutter of a diagnostic takes: ` 12 | `.
 const gutter_width = 6;
 
+/// True when every line of `sql` fits in `width` columns after the gutter. A `width` of 0 has no limit.
+fn fitsWidth(sql: []const u8, width: usize) bool {
+    if (width == 0) return true;
+    var widest: usize = 0;
+    var lines = std.mem.splitScalar(u8, sql, '\n');
+    while (lines.next()) |line| widest = @max(widest, codePoints(line));
+    return widest + gutter_width <= width;
+}
+
+/// A statement as a diagnostic shows it, and the diagnostic with its labels placed on that text.
+const Shown = struct {
+    source: []const u8,
+    diagnostic: Diagnostic.Diagnostic,
+};
+
+/// `sql` as an error's diagnostic shows it. When a line is wider than `width`, a query is formatted
+/// one clause per line, with its subqueries indented, and each label is moved to the same text in
+/// the formatted statement. A statement that is not a query, or a label that cannot be placed,
+/// falls back to `displaySource`.
+fn diagnosticSource(
+    arena: Allocator,
+    tree: *const parser_api.Tree,
+    sql: []const u8,
+    options: SqlLexer.Options,
+    width: usize,
+    diagnostic: Diagnostic.Diagnostic,
+) Allocator.Error!Shown {
+    if (fitsWidth(sql, width)) return .{ .source = sql, .diagnostic = diagnostic };
+    if (try formattedDiagnostic(arena, sql, options, diagnostic)) |shown| return shown;
+    return .{ .source = try displaySource(arena, tree, sql, width), .diagnostic = diagnostic };
+}
+
+/// The diagnostic on `sql` formatted, its labels mapped from `sql` into the formatted text. Null
+/// when the statement is not laid out as a query, or a label cannot be placed in it.
+fn formattedDiagnostic(arena: Allocator, sql: []const u8, options: SqlLexer.Options, diagnostic: Diagnostic.Diagnostic) Allocator.Error!?Shown {
+    const formatted = try SqlFormat.format(arena, sql, options);
+    if (!formatted.laid_out) return null;
+    const labels = try arena.alloc(Diagnostic.Label, diagnostic.labels.len);
+    for (diagnostic.labels, labels) |label, *moved| {
+        const span = formatted.mapSpan(label.start, label.end) orelse return null;
+        moved.* = label;
+        moved.start = span.start;
+        moved.end = span.end;
+    }
+    var moved_diagnostic = diagnostic;
+    moved_diagnostic.labels = labels;
+    return .{ .source = formatted.text, .diagnostic = moved_diagnostic };
+}
+
 /// `sql` as a diagnostic shows it: when a line is wider than `width`, the space before each
 /// clause of the outer statement (FROM, JOIN, WHERE, GROUP BY, ...) becomes a newline. The length
 /// stays the same, so the byte offsets of labels still point at the same text.
 fn displaySource(arena: Allocator, tree: *const parser_api.Tree, sql: []const u8, width: usize) Allocator.Error![]const u8 {
-    if (width == 0) return sql;
-    var widest: usize = 0;
-    var lines = std.mem.splitScalar(u8, sql, '\n');
-    while (lines.next()) |line| widest = @max(widest, codePoints(line));
-    if (widest + gutter_width <= width) return sql;
+    if (fitsWidth(sql, width)) return sql;
 
     const out = try arena.dupe(u8, sql);
     var depth: usize = 0;
@@ -568,6 +615,57 @@ test "a long statement is broken at its outer clauses, and keeps its length" {
         \\WHERE u.id > 1
         \\ORDER BY 1
     , shown);
+}
+
+test "a wide query is formatted for its diagnostic, with every label moved to the same text" {
+    const allocator = std.testing.allocator;
+    var syntax = Syntax.init(allocator, true);
+    defer syntax.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    // The statement ends too soon: the error is at the end, and the `(` that is never closed has
+    // a label of its own. Wide characters before the `(` take two columns each.
+    const sql = "select name from people where name <> '東京' and id in (select id from pets where kind = 'cat'";
+    try syntax.explainError(&out.writer, sql, Syntax.parse_error_code, "You have an error in your SQL syntax", null, .{ .width = 60 });
+    try std.testing.expectEqualStrings(
+        \\ --> query:6:21
+        \\  |
+        \\3 | where name <> '東京' and id in (
+        \\  |                                - this `(` is never closed
+        \\...
+        \\6 |   where kind = 'cat'
+        \\  |                     ^ unexpected end of input, expecting FOR, LOCK, SELECT, TABLE, VALUES or WITH, ...
+        \\
+    , out.written());
+
+    // A query that fits is shown as typed.
+    out.clearRetainingCapacity();
+    try syntax.explainError(&out.writer, "SELECT a FROM t FROM x", Syntax.parse_error_code, "", null, .{ .width = 60 });
+    try std.testing.expectEqualStrings(
+        \\ --> query:1:17
+        \\  |
+        \\1 | SELECT a FROM t FROM x
+        \\  |                 ^^^^ "FROM" is not valid at this position, expecting SEMICOLON
+        \\
+    , out.written());
+}
+
+test "a wide statement that is not a query keeps its clause breaks in place" {
+    const allocator = std.testing.allocator;
+    var syntax = Syntax.init(allocator, true);
+    defer syntax.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    try syntax.explainError(&out.writer, "UPDATE people SET name = 'x', nickname = 'y' WHERE id = = 1", Syntax.parse_error_code, "", null, .{ .width = 40 });
+    try std.testing.expectEqualStrings(
+        \\ --> query:3:12
+        \\  |
+        \\3 | WHERE id = = 1
+        \\  |            ^ "=" is not valid at this position, expecting IS
+        \\
+    , out.written());
 }
 
 test "a valid statement prints nothing, and so does a disabled syntax" {

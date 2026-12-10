@@ -449,6 +449,25 @@ at the start of a statement, such as `\P less` on its own line.
 - `rehash`, `\#`: reloads the names used for completion.
 - `yank [format]`, `\y [format]`: copies the last result set to the clipboard. This is
   thysql's own command, not from mysql.cc. See [output formats](#output-formats).
+- `\f`, `\replicas N` and `\watch [s]` are thysql's own statement tools. Each goes on its own
+  line, at the main or `->` prompt, and acts on the statement being typed, else the last one
+  run, failed or not. They are interactive only.
+- `\f`: puts the statement, formatted, in the line editor. See
+  [format a statement](#format-a-statement).
+- `\replicas N`: runs the statement once on each backend that N fresh connections reach.
+  thysql's own command. See [replicas](#replicas).
+- `\watch [s]`: runs the pending statement, or else the last one, on the same session, then
+  again `s` seconds (default 2, fractions allowed) after each run ends. The first result
+  prints at once. After that the whole result prints again only when it changed: a row, the
+  row order, a NULL, a column, or for a statement without rows its affected rows and info.
+  Timing alone is not a change, and an unchanged run prints nothing. An error prints once
+  and ends the watch, and Ctrl-C returns to the prompt. Keep the order fixed with
+  `ORDER BY`, since a new order counts as a change. This is thysql's own command.
+
+  ```text
+  thysql> select id, state from jobs where state <> 'done' order by id
+      -> \watch 5
+  ```
 - Flags: `--pager[=cmd]`, `--tee=file`, `--show-warnings`. Pager and tee are
   interactive only, as in mysql.cc.
 
@@ -456,6 +475,24 @@ Not supported: server-side `help <topic>`, and backslash commands in the middle
 of a statement. In batch input, a named command such as `quit` must end with its
 delimiter, unless it is the last input. Batch input ignores `prompt`, and `rehash`
 does nothing there, as in mysql.cc.
+
+### format a statement
+
+`\f` on its own line puts the statement in the line editor, one clause per line, and
+runs nothing. It takes the statement you are typing, else the last one you ran. Change
+it and press Enter, or press Ctrl-C to drop it. The tokens keep their case and spelling,
+and comments stay where they are.
+
+```text
+thysql> select id, name from people where id = 7
+    -> \f
+thysql> select id, name
+from people
+where id = 7
+```
+
+Add `;` and press Enter to run it. A statement recalled from before keeps its delimiter,
+or its `\G` or `\J`, so Enter alone runs it again.
 
 ## output formats
 
@@ -538,6 +575,8 @@ thysql> \y csv
 Copied 50 rows as csv to the clipboard (1.2 KB).
 ```
 
+Tab completes the format: `\y j<Tab>` becomes `\y json`, and `\y <Tab>` lists them all.
+
 - Only the last result set of a statement is kept. A statement that returns no result set
   leaves it alone. A result set over `clipboard-max-bytes` is not kept, and `\y` says so.
 - `clipboard-max-bytes` defaults to `64M`. Sizes take `K`, `M` or `G` for powers of 1024, or
@@ -557,6 +596,49 @@ clipboard-format = csv
 clipboard-command = pbcopy
 clipboard-max-bytes = 512K
 ```
+
+## replicas
+
+`\replicas N` makes N fresh connections through the endpoint in use, such as a reader
+endpoint in front of several replicas, and runs the statement once on each distinct backend
+they reach. It acts on the statement being typed, else the last one, failed or not.
+
+```
+thysql> select count(*) as pending from jobs where state = 'pending'
+    -> \replicas 4
+[1/4] reader-a:3306 (server_id 101)
++---------+
+| pending |
++---------+
+|      12 |
++---------+
+1 row in set (0.002 sec)
+
+[2/4] reader-a:3306 (server_id 101) (already seen on attempt 1)
+[3/4] reader-b:3306 (server_id 102)
++---------+
+| pending |
++---------+
+|       9 |
++---------+
+1 row in set (0.002 sec)
+
+[4/4] connection failed: Can't connect to server on 'reader.db.internal' (110)
+4 attempts, 2 distinct replicas, 1 repeat, 1 connection failure
+```
+
+- Each attempt opens its own connection with the current settings and database. An auth
+  command runs again for it. Your session is not used, so its transaction, variables and
+  connection ID are as they were. Each sample starts a new session, without your `@` variables.
+- A backend is named by `SELECT @@hostname, @@port, @@server_id`, asked before the statement
+  runs. A backend seen before is reported and not asked again, even when its run failed.
+- A connection or that lookup failing uses up its attempt. A failed statement prints its
+  error under its backend, and sampling goes on.
+- Ctrl-C stops sampling. A statement in flight gets `KILL QUERY` on its own backend, from a new
+  connection that first checks it reached that backend.
+- The statement runs once per backend, so keep to reads.
+- Ctrl-C does not reach an auth command or pager that `\replicas` starts. Sampling stops
+  once it returns.
 
 ## prompt
 
@@ -748,6 +830,8 @@ The parser is used in these ways:
   The traditional table, `FORMAT=TREE`, `FORMAT=JSON` (both of MySQL's versions and
   MariaDB's) and `EXPLAIN ANALYZE` are read; no other query is sent. A statement with
   a line wider than the terminal is shown broken at its clauses, here and after errors.
+  After an error, a query that is too wide is shown as `\f` formats it, with its
+  subqueries indented, and each label stays under the same text.
 - **Completion.** Tab and the hint take the parser's candidates at the cursor, and the
   names come from the names that completion loads. When the parser gives nothing, the
   lexer's context is used.

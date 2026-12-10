@@ -75,6 +75,21 @@ class ClipboardTests(E2ETestCase):
                 )
                 self.finish(session)
 
+    def test_tab_completes_the_yank_format(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                path = self.copy_file(server)
+                self.write_copy_command(self.copy_to(path))
+                session = self.start(server)
+                self.run_line(session, server, "select id, name from people where id = 1;")
+
+                session.send("\\y c\t")
+                session.expect("\\y csv")
+                text = self.run_line(session, server, "")
+                self.assertIn("Copied 1 rows as csv to the clipboard (", text)
+                self.assertEqual(self.read_copy(path), "id,name\n1,alice\n")
+                self.finish(session)
+
     def test_yank_copies_only_the_last_result_set(self):
         for server in self.each_server():
             with self.subTest(server=server.name):

@@ -219,6 +219,29 @@ pub const DB = struct {
         };
     }
 
+    /// Opens a second, separately owned connection with this one's settings and current database,
+    /// through the same password source, so an auth command runs again for it. This connection is
+    /// left alone: its session, transaction, and connection ID do not change. As with `open`, a
+    /// failed connect leaves its error in `failure`. The caller closes the DB that it returns.
+    pub fn openSibling(self: *const DB, failure: *ConnectFailure) !DB {
+        var locked = self.locked;
+        locked.insert(.database);
+        return open(self.allocator, .{
+            .host = self.base.host,
+            .user = self.base.user,
+            .password = self.password,
+            .password_provider = self.password_provider,
+            .database = self.database,
+            .port = self.base.port,
+            .socket = self.base.socket,
+            .protocol = self.base.protocol,
+            .tls = self.base.tls,
+            .connect_timeout = self.connect_timeout,
+            .locked = locked,
+            .auth_command = self.auth_command,
+        }, failure);
+    }
+
     pub fn close(self: *DB) void {
         C.mysql_close(self.conn);
         self.allocator.free(self.host);
@@ -431,6 +454,12 @@ pub const DB = struct {
         if (C.mysql_real_query(killer, command.ptr, command.len) != 0) {
             return error.ExecError;
         }
+    }
+
+    /// Shuts the connection's socket from another thread, so a statement waiting on it fails at
+    /// once with a lost connection. The server may still finish the statement. Close the DB after.
+    pub fn cancel(self: *DB) void {
+        _ = C.mariadb_cancel(self.conn);
     }
 
     pub fn serverName(self: *DB) []const u8 {
@@ -862,6 +891,27 @@ pub fn countFieldBytes(result: Result) u64 {
     }
     rewindResult(result);
     return total;
+}
+
+/// Passes a stored result's columns and every field of every row to `sink`, which has
+/// `columns(count)`, `column(name, type)`, `row()` and `field(value)`. A NULL field comes as
+/// null, so it differs from an empty string, and each field comes whole, however wide. The
+/// cursor is back on the first row afterwards, so the result can still be rendered.
+pub fn visitResult(result: Result, sink: anytype) void {
+    const fields = resultFields(result);
+    sink.columns(fields.len);
+    for (fields) |field| {
+        sink.column(field.name[0..field.name_length], @intCast(field.type));
+    }
+    rewindResult(result);
+    while (C.mysql_fetch_row(result)) |row| {
+        const lengths = C.mysql_fetch_lengths(result);
+        sink.row();
+        for (0..fields.len) |index| {
+            sink.field(if (row[index] == null) null else row[index][0..lengths[index]]);
+        }
+    }
+    rewindResult(result);
 }
 
 /// Frees a row from `DB.firstRowCopy`.
@@ -2783,6 +2833,54 @@ test "render table caps very wide values" {
     try writer.writer.print("+\n", .{});
 
     try expectRendered(&result, writer.written());
+}
+
+/// The `\watch` fingerprint of a fixture result set.
+fn watchFingerprint(result: *C.struct_st_mysql_res) u64 {
+    var hash: @import("watch.zig").Fingerprint = .{};
+    visitResult(result, &hash);
+    return hash.final();
+}
+
+test "visitResult fingerprints whole fields past the display width and rewinds" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlField("v", 0, C.MYSQL_TYPE_VAR_STRING),
+    };
+    var long_value: [maxTableColumnDisplayWidth + 8]u8 = @splat('a');
+    var row_storage: MysqlRowStorageLarge = undefined;
+    initMysqlRowStorageLarge(&row_storage, &long_value);
+    var row = mysqlRow(&row_storage, null);
+    var data = mysqlData(&row, 1, fields.len);
+    var result = mysqlResult(&fields, &data, &row_storage.lengths);
+    const before = watchFingerprint(&result);
+    try std.testing.expectEqual(before, watchFingerprint(&result));
+
+    // The table shows only the first maxTableColumnDisplayWidth bytes. The change is after them.
+    long_value[maxTableColumnDisplayWidth + 4] = 'b';
+    initMysqlRowStorageLarge(&row_storage, &long_value);
+    try std.testing.expect(before != watchFingerprint(&result));
+
+    // The cursor is back on the first row, so the result still renders.
+    try std.testing.expect(C.mysql_fetch_row(&result) != null);
+}
+
+test "visitResult fingerprints NULL apart from an empty string, and the column names" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlField("v", 4, C.MYSQL_TYPE_VAR_STRING),
+    };
+    var row_storage: MysqlRowStorage1 = undefined;
+    initMysqlRowStorage1(&row_storage, null);
+    var row = mysqlRow(&row_storage, null);
+    var data = mysqlData(&row, 1, fields.len);
+    var result = mysqlResult(&fields, &data, &row_storage.lengths);
+    const with_null = watchFingerprint(&result);
+
+    initMysqlRowStorage1(&row_storage, "");
+    const with_empty = watchFingerprint(&result);
+    try std.testing.expect(with_null != with_empty);
+
+    fields[0] = mysqlField("w", 4, C.MYSQL_TYPE_VAR_STRING);
+    try std.testing.expect(with_empty != watchFingerprint(&result));
 }
 
 test "render accented table using display width" {

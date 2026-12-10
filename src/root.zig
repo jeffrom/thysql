@@ -17,8 +17,11 @@ const OptionFile = @import("option_file.zig");
 const Password = @import("password.zig");
 const Prompt = @import("prompt.zig");
 const Readline = @import("readline.zig");
+const Replicas = @import("replicas.zig");
 const replete = @import("replete");
 const SqlCompletion = @import("sql_completion.zig");
+const SqlFormat = @import("sql/format.zig");
+const SqlLexer = @import("sql/lexer.zig");
 const Syntax = @import("syntax.zig").Syntax;
 const SyntaxDisplay = @import("syntax.zig").Display;
 const SqlHighlight = @import("sql_highlight.zig");
@@ -26,6 +29,7 @@ const Theme = @import("theme.zig");
 const ChildEnvironment = @import("child_environment.zig");
 const ProgramResume = @import("program_resume.zig");
 const ConfigFile = @import("config_file.zig");
+const Watch = @import("watch.zig");
 pub const Unicode = @import("unicode.zig");
 
 /// Settings and state that only the interactive client has. Batch input runs without
@@ -95,6 +99,8 @@ const ConnectionSwitch = struct {
 
 var sigint_requested = std.atomic.Value(bool).init(false);
 var query_executing = std.atomic.Value(bool).init(false);
+/// Where Ctrl-C goes while `\replicas` samples: its own connections, not the main one.
+var replica_interrupt: Replicas.Interrupt = .{};
 
 fn resumeArguments(allocator: Allocator, executable: []const u8, db: *const Mysql.DB, supplier: *const Password.Supplier, delimiter: []const u8) ![][]const u8 {
     const socket = if (db.conn.unix_socket == null) "" else std.mem.sliceTo(db.conn.unix_socket, 0);
@@ -341,6 +347,7 @@ fn writeVersion(out: *std.Io.Writer, version: []const u8, commit: []const u8, cl
 }
 
 fn handleSigint(_: std.posix.SIG) callconv(.c) void {
+    Watch.noteSigint();
     if (query_executing.load(.monotonic)) {
         sigint_requested.store(true, .release);
     }
@@ -379,7 +386,11 @@ const QueryInterruptWorker = struct {
     fn run(self: *QueryInterruptWorker) void {
         while (self.running.load(.acquire)) {
             if (sigint_requested.swap(false, .acq_rel) and query_executing.load(.acquire)) {
-                self.db.killRunningQuery() catch {};
+                if (replica_interrupt.isActive()) {
+                    replica_interrupt.request();
+                } else {
+                    self.db.killRunningQuery() catch {};
+                }
             }
             pollSleep();
         }
@@ -1090,6 +1101,8 @@ const ReplContext = struct {
     readline: *Readline.Session,
     /// Reports use the real terminal writer, so redirected output never contains OSC 7577.
     resume_enabled: bool = false,
+    /// What the next line read starts with, as `\f` leaves it. Owned; the read takes it.
+    next_line: ?[]u8 = null,
 };
 
 fn reportResume(context: *ReplContext) void {
@@ -1184,7 +1197,10 @@ fn readOneLine(
     const prompt = try interactivePrompt(context, scanner);
     defer db.allocator.free(prompt);
 
-    const line = switch (try context.readline.one(prompt, context.scanner)) {
+    const initial = context.next_line;
+    context.next_line = null;
+    defer if (initial) |text| db.allocator.free(text);
+    const line = switch (try context.readline.one(prompt, context.scanner, initial orelse "")) {
         .line => |text| text,
         .cancelled => {
             // Ctrl-C drops the whole pending statement, as \c does, so the next prompt is the primary one.
@@ -1214,6 +1230,20 @@ fn readOneLine(
     }
     if (line.len == 0 and scanner.pendingQuery().sql.len == 0) {
         return false;
+    }
+
+    // A statement tool on its own line acts on the pending statement, else the last one. Inside a
+    // quoted literal or a block comment the line belongs to the SQL.
+    switch (scanner.promptKind()) {
+        .main, .continuation => if (ClientCommand.parseTool(line)) |parsed| {
+            switch (parsed) {
+                .invalid => |message| try stdout.writeAll(message),
+                .tool => |tool| try runTool(context, stdout, stderr, tool),
+            }
+            try stdout.flush();
+            return false;
+        },
+        else => {},
     }
 
     // A client command at the start of a line runs at once, without a delimiter, as in mysql.cc.
@@ -1248,6 +1278,261 @@ fn readOneLine(
     try stdout.flush();
     return false;
 }
+
+/// The statement a tool acts on: the pending one, else the last one submitted. `sql` is owned.
+const ToolTarget = struct {
+    sql: []u8,
+    terminator: Batch.Terminator,
+    /// True when the statement was pending. It has been taken out of the scanner.
+    pending: bool,
+
+    fn query(self: *const ToolTarget) Batch.Query {
+        return .{ .sql = self.sql, .terminator = self.terminator };
+    }
+
+    fn deinit(self: *ToolTarget, allocator: Allocator) void {
+        allocator.free(self.sql);
+    }
+};
+
+/// Takes the pending statement out of the scanner, so it is used exactly once, or copies the last
+/// statement submitted, which keeps its `\G` or `\J`. Null when there is neither.
+fn takeToolTarget(context: *ReplContext) !?ToolTarget {
+    const allocator = context.db.allocator;
+    const pending = context.scanner.pendingQuery();
+    if (pending.sql.len != 0) {
+        const sql = try allocator.dupe(u8, pending.sql);
+        context.scanner.reset();
+        return .{ .sql = sql, .terminator = pending.terminator, .pending = true };
+    }
+    return recallLastQuery(allocator, context.last_query);
+}
+
+/// A copy of the last statement submitted, with its `\G` or `\J`. Null when there is none.
+fn recallLastQuery(allocator: Allocator, last_query: *const std.ArrayList(u8)) !?ToolTarget {
+    if (last_query.items.len == 0) return null;
+    const last = Batch.parseQueryInput(last_query.items);
+    return .{ .sql = try allocator.dupe(u8, last.sql), .terminator = last.terminator, .pending = false };
+}
+
+/// Runs a statement tool typed at the prompt. A pending statement that the tool runs becomes the
+/// last statement and goes into the history, as one ended with the delimiter does.
+fn runTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, tool: ClientCommand.Tool) !void {
+    const allocator = context.db.allocator;
+    var target = (try takeToolTarget(context)) orelse {
+        try stdout.writeAll(switch (tool) {
+            .format => "No statement to format. Type one first.\n",
+            .replicas, .watch => "No statement to run. Type one first.\n",
+        });
+        return;
+    };
+    defer target.deinit(allocator);
+    if (target.pending and tool != .format) {
+        try rememberLastQuery(allocator, context.last_query, target.query());
+        try addQueryToHistory(allocator, target.query(), context.scanner.delimiterText(), context.readline, context.repl.history_ignore);
+    }
+    switch (tool) {
+        .format => try formatTool(context, stdout, &target),
+        .replicas => |attempts| try replicasTool(context, stdout, stderr, target.query(), attempts),
+        .watch => |interval_ns| try watchTool(context, stdout, stderr, target.query(), interval_ns),
+    }
+}
+
+/// `\f`: puts the statement, formatted, in the line editor for the next read. Nothing runs until
+/// the user submits it, and Ctrl-C drops it.
+fn formatTool(context: *ReplContext, stdout: *std.Io.Writer, target: *ToolTarget) !void {
+    _ = stdout;
+    const allocator = context.db.allocator;
+    const text = try formatToolText(allocator, target, context.scanner.delimiterText(), context.repl.syntax.lexer);
+    if (context.next_line) |old| allocator.free(old);
+    context.next_line = text;
+}
+
+/// The text `\f` puts in the line editor. A recalled statement ends with its `\G` or `\J`, else
+/// with `delimiter`, so Enter alone runs it again. A pending one gets no terminator: the user ends
+/// it as usual, once it is edited.
+fn formatToolText(allocator: Allocator, target: *const ToolTarget, delimiter: []const u8, lexer: SqlLexer.Options) ![]u8 {
+    const terminator: ?[]const u8 = if (target.pending) null else (target.terminator.text() orelse delimiter);
+    return SqlFormat.editableText(allocator, target.sql, lexer, terminator);
+}
+
+/// `\replicas N`: runs the statement once per backend that `attempts` fresh connections reach.
+/// Each attempt has its own connection, so the main session is untouched. Ctrl-C goes to the
+/// sample for the whole run, including while a connection opens.
+fn replicasTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, attempts: u32) !void {
+    const allocator = context.db.allocator;
+    var sample_query: SampleQuery = .{ .context = context, .stderr = stderr, .query = query };
+    var runner: Replicas.Live = .{
+        .main = context.db,
+        .query = .{ .ctx = &sample_query, .runFn = SampleQuery.run },
+        .interrupt = &replica_interrupt,
+    };
+    // Ctrl-C is left to the interrupt worker's thread. On this one it would break a TLS read at
+    // once, before the worker could stop the statement on its backend. This is pthread_sigmask,
+    // because sigprocmask blocks the signal in every thread on macOS.
+    var sigint_set = std.posix.sigemptyset();
+    std.posix.sigaddset(&sigint_set, .INT);
+    var old_mask: std.posix.sigset_t = undefined;
+    _ = std.c.pthread_sigmask(std.posix.SIG.BLOCK, &sigint_set, &old_mask);
+    defer {
+        var unused: std.posix.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(std.posix.SIG.SETMASK, &old_mask, &unused);
+    }
+    replica_interrupt.begin(context.io, allocator, context.db);
+    defer replica_interrupt.end();
+    beginInterruptibleQuery();
+    defer endInterruptibleQuery();
+    _ = try Replicas.sample(allocator, &runner, stdout, attempts);
+}
+
+/// Runs a statement once on a `\replicas` connection and renders it as `executeQuery` does. It does
+/// not reconnect, which could reach another backend, and `\y` does not keep the result, because its
+/// connection closes next.
+const SampleQuery = struct {
+    context: *ReplContext,
+    stderr: *std.Io.Writer,
+    query: Batch.Query,
+
+    fn run(ctx: *anyopaque, db: *Mysql.DB, stdout: *std.Io.Writer) anyerror!bool {
+        const self: *SampleQuery = @ptrCast(@alignCast(ctx));
+        const context = self.context;
+        const sql = self.query.sql;
+        const start = std.Io.Clock.Timestamp.now(context.io, .awake);
+        var exec_result = db.exec(sql) catch |err| switch (err) {
+            Mysql.DBError.ExecError, Mysql.DBError.StoreResultError => {
+                try db.renderLastError(stdout);
+                try context.repl.syntax.explainError(stdout, sql, db.lastErrno(), db.lastErrorMessage(), context.repl.names, diagnosticDisplay(&context.repl));
+                try context.client.afterStatement(db, stdout, 0, db.lastErrno());
+                return false;
+            },
+            else => return err,
+        };
+
+        const format = replFormat(context.options, self.query);
+        const render_options: Mysql.RenderOptions = .{
+            .allocator = db.allocator,
+            .column_names = context.options.showColumnNames(format),
+            .raw = context.options.raw,
+            .stderr = self.stderr,
+            .pretty = format == .json,
+        };
+        var warnings: u32 = 0;
+        while (true) {
+            const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(context.io, .awake)).raw.nanoseconds;
+            switch (exec_result) {
+                .result => |result| {
+                    defer Mysql.freeResult(result);
+                    warnings = db.warningCount();
+                    try renderResult(context.client, &context.repl, sql, result, format, render_options, self.stderr, elapsed_ns, warnings);
+                },
+                .ok => |ok| {
+                    warnings = ok.warnings;
+                    try Mysql.render_ok_timed(stdout, ok, elapsed_ns);
+                },
+            }
+            exec_result = (db.nextResult() catch |err| switch (err) {
+                Mysql.DBError.ExecError, Mysql.DBError.StoreResultError => {
+                    const error_code = db.lastErrno();
+                    try db.renderLastError(stdout);
+                    try context.client.afterStatement(db, stdout, warnings, error_code);
+                    return false;
+                },
+                else => return err,
+            }) orelse break;
+        }
+        try context.client.afterStatement(db, stdout, warnings, 0);
+        return true;
+    }
+};
+
+/// `\watch [seconds]`: runs the statement now and again `interval_ns` after each run ends, and
+/// prints the result whenever it changes.
+fn watchTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, interval_ns: u64) !void {
+    var runner: WatchRunner = .{ .context = context, .stdout = stdout, .stderr = stderr, .query = query };
+    defer runner.discard();
+    Watch.begin();
+    defer Watch.end();
+    try Watch.run(&runner, interval_ns);
+}
+
+/// Runs `\watch` polls on the session, for `Watch.run`. A poll that fails prints its error as a
+/// statement does, and a lost connection is reconnected, without running the statement again, so
+/// the prompt that follows works.
+const WatchRunner = struct {
+    context: *ReplContext,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    query: Batch.Query,
+    poll_results: Watch.Poll = .{},
+    elapsed_ns: i96 = 0,
+
+    pub fn poll(self: *WatchRunner) !?u64 {
+        const db = self.context.db;
+        const start = std.Io.Clock.Timestamp.now(self.context.io, .awake);
+        beginInterruptibleQuery();
+        defer endInterruptibleQuery();
+        self.poll_results.collect(db.allocator, db, self.query.sql) catch |err| switch (err) {
+            Mysql.DBError.ExecError, Mysql.DBError.StoreResultError => {
+                try self.fail();
+                return null;
+            },
+            else => return err,
+        };
+        self.elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(self.context.io, .awake)).raw.nanoseconds;
+        return self.poll_results.fingerprint();
+    }
+
+    fn fail(self: *WatchRunner) !void {
+        const db = self.context.db;
+        const error_code = db.lastErrno();
+        try db.renderLastError(self.stdout);
+        try self.context.repl.syntax.explainError(self.stdout, self.query.sql, error_code, db.lastErrorMessage(), self.context.repl.names, diagnosticDisplay(&self.context.repl));
+        try self.context.client.afterStatement(db, self.stdout, 0, error_code);
+        // As after a typed statement, but the statement does not run again: the watch has ended.
+        if (canRefreshAuth(db, &self.context.repl)) {
+            _ = try refreshAuthSession(db, self.stdout, &self.context.repl);
+        } else if (canReconnect(db, &self.context.repl)) {
+            _ = try reconnectSession(db, self.stdout, &self.context.repl);
+        }
+    }
+
+    /// Renders the poll as `executeQuery` renders a statement, in the statement's format.
+    pub fn show(self: *WatchRunner) !void {
+        const client = self.context.client;
+        const db = self.context.db;
+        const format = replFormat(self.context.options, self.query);
+        const render_options: Mysql.RenderOptions = .{
+            .allocator = db.allocator,
+            .column_names = self.context.options.showColumnNames(format),
+            .raw = self.context.options.raw,
+            .stderr = self.stderr,
+            .pretty = format == .json,
+        };
+        for (self.poll_results.items.items) |*item| switch (item.*) {
+            .result => |*stored| {
+                const result = stored.result.?;
+                // `yank` keeps the last result set shown, which then belongs to the client.
+                if (client.keepResult(result)) stored.result = null;
+                try renderResult(client, &self.context.repl, self.query.sql, result, format, render_options, self.stderr, self.elapsed_ns, stored.warnings);
+            },
+            .ok => |ok| try Mysql.render_ok_timed(self.stdout, ok, self.elapsed_ns),
+        };
+        try client.afterStatement(db, self.stdout, self.poll_results.lastWarnings(), 0);
+        try self.stdout.flush();
+    }
+
+    pub fn discard(self: *WatchRunner) void {
+        self.poll_results.deinit(self.context.db.allocator);
+    }
+
+    pub fn interrupted(_: *WatchRunner) bool {
+        return Watch.interrupted();
+    }
+
+    pub fn wait(self: *WatchRunner, interval_ns: u64) bool {
+        return Watch.wait(self.context.io, interval_ns);
+    }
+};
 
 const BatchContext = struct {
     db: *Mysql.DB,
@@ -1560,6 +1845,7 @@ pub fn runREPL(
     // applied here, so a pair starts listening for appearance changes.
     switcher.repl = &context.repl;
     applyTheme(&switcher, &context.repl, theme_choice);
+    defer if (context.next_line) |text| allocator.free(text);
     while (true) {
         reportResume(&context);
         const done = try readOneLine(&context, out, stderr, env);
@@ -1677,6 +1963,38 @@ test "editor initial query prefers pending input over last query" {
     try std.testing.expectEqualStrings("select 2", editorInitialQuery(&scanner, &last_query));
 }
 
+test "\\f recalls a statement with the active delimiter, or with its \\G" {
+    const allocator = std.testing.allocator;
+    var scanner: Batch.Scanner = .{};
+    defer scanner.deinit(allocator);
+    try scanner.setDelimiter("$$");
+    var last_query: std.ArrayList(u8) = .empty;
+    defer last_query.deinit(allocator);
+
+    try rememberLastQuery(allocator, &last_query, .{ .sql = "select a from t where b = 1", .terminator = .none });
+    var recalled = (try recallLastQuery(allocator, &last_query)).?;
+    defer recalled.deinit(allocator);
+    const text = try formatToolText(allocator, &recalled, scanner.delimiterText(), .{});
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("select a\nfrom t\nwhere b = 1$$", text);
+
+    try rememberLastQuery(allocator, &last_query, .{ .sql = "select a from t", .terminator = .vertical });
+    var vertical = (try recallLastQuery(allocator, &last_query)).?;
+    defer vertical.deinit(allocator);
+    const vertical_text = try formatToolText(allocator, &vertical, scanner.delimiterText(), .{});
+    defer allocator.free(vertical_text);
+    try std.testing.expectEqualStrings("select a\nfrom t\\G", vertical_text);
+}
+
+test "\\f leaves a pending statement without a terminator" {
+    const allocator = std.testing.allocator;
+    var target: ToolTarget = .{ .sql = try allocator.dupe(u8, "select id, name from people where id = 7"), .terminator = .none, .pending = true };
+    defer target.deinit(allocator);
+    const text = try formatToolText(allocator, &target, ";", .{});
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("select id, name\nfrom people\nwhere id = 7", text);
+}
+
 test "detect edit client command" {
     try std.testing.expect(isEditCommand("\\e"));
     try std.testing.expect(isEditCommand(" edit "));
@@ -1743,10 +2061,12 @@ test {
         @import("password.zig"),
         @import("prompt.zig"),
         @import("readline.zig"),
+        @import("replicas.zig"),
         @import("result_value.zig"),
         @import("sql/keywords.zig"),
         @import("sql/lexer.zig"),
         @import("sql/context.zig"),
+        @import("sql/format.zig"),
         @import("sql/lexer_test.zig"),
         @import("sql/parser.zig"),
         @import("sql/semantics.zig"),
@@ -1760,6 +2080,7 @@ test {
         @import("syntax.zig"),
         @import("theme.zig"),
         @import("unicode.zig"),
+        @import("watch.zig"),
     };
 }
 

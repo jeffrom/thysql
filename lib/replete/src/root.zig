@@ -301,6 +301,8 @@ pub const Repl = struct {
     hint_shown: bool = false,
     /// Whether the last drawing skipped the highlighter, because input was still buffered.
     unhighlighted: bool = false,
+    /// The text the next line starts with, set by `setNextLine`. Empty for an empty line.
+    next_line: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, cfg: *const ReplConfig) !Repl {
         return .{
@@ -338,12 +340,21 @@ pub const Repl = struct {
         self.last_search.deinit(self.gpa);
         self.clearUndo();
         self.undo.deinit(self.gpa);
+        self.next_line.deinit(self.gpa);
     }
 
     /// Sets the prompt used by later `readline` calls. The slice is not copied:
     /// it must stay valid until the prompt is changed or the last call finishes.
     pub fn setPrompt(self: *Repl, prompt: []const u8) void {
         self.prompt = prompt;
+    }
+
+    /// Makes the next `readline` start with `text` already in the line, with the cursor at its
+    /// end, so the user can change it before accepting it. It applies to that one line only.
+    /// The text is copied, and it may hold newlines, which stay in the line.
+    pub fn setNextLine(self: *Repl, text: []const u8) std.mem.Allocator.Error!void {
+        self.next_line.clearRetainingCapacity();
+        try self.next_line.appendSlice(self.gpa, text);
     }
 
     /// Sets the prompt with `setPrompt`, then reads one line.
@@ -417,7 +428,9 @@ pub const Repl = struct {
 
     fn editStart(self: *Repl) !void {
         self.buf.clearRetainingCapacity();
-        self.pos = 0;
+        try self.buf.appendSlice(self.gpa, self.next_line.items);
+        self.next_line.clearRetainingCapacity();
+        self.pos = self.buf.items.len;
         const size = terminal.size();
         self.cols = self.cfg.columns orelse size.columns;
         self.rows = self.cfg.rows orelse size.rows;
@@ -1874,6 +1887,45 @@ test "readlineOwned copies the line so it survives the next read" {
     try std.testing.expectEqualStrings("second", try repl.readlinePrompt("> "));
     try std.testing.expectEqualStrings("first", first);
     try std.testing.expectEqual(@as(u8, 0), first[first.len]);
+}
+
+test "setNextLine starts one line with editable text, newlines included" {
+    const allocator = std.testing.allocator;
+    var input: Io.Reader = .fixed(" = 8" ++ testKeys.enter ++ "next" ++ testKeys.enter);
+    var output: Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const cfg: ReplConfig = .{
+        .prompt = "> ",
+        .in = &input,
+        .out = &output.writer,
+        .columns = 80,
+    };
+    var repl = try Repl.init(allocator, &cfg);
+    defer repl.deinit();
+
+    try repl.setNextLine("select id\nfrom t\nwhere id");
+    try std.testing.expectEqualStrings("select id\nfrom t\nwhere id = 8", try repl.readline());
+    // The text was for that line only.
+    try std.testing.expectEqualStrings("next", try repl.readline());
+}
+
+test "a line started with setNextLine is dropped when it is cancelled" {
+    const allocator = std.testing.allocator;
+    var input: Io.Reader = .fixed(testKeys.ctrl_c ++ "after" ++ testKeys.enter);
+    var output: Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const cfg: ReplConfig = .{
+        .prompt = "> ",
+        .in = &input,
+        .out = &output.writer,
+        .columns = 80,
+    };
+    var repl = try Repl.init(allocator, &cfg);
+    defer repl.deinit();
+
+    try repl.setNextLine("select 1");
+    try std.testing.expectError(ReplError.Cancelled, repl.readline());
+    try std.testing.expectEqualStrings("after", try repl.readline());
 }
 
 test "readlineTerminal fails without reading input when fd is not a terminal" {
