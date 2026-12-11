@@ -22,7 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Check version against build.zig.zon
         id: version
         env:
@@ -70,12 +70,10 @@ jobs:
       PKG_OS: ${{ matrix.os }}
       PKG_ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
         run: |
@@ -109,7 +107,7 @@ jobs:
       - name: Package (Ubuntu)
         if: runner.os == 'Linux'
         run: tools/package.sh "$VERSION" "$PKG_OS" "$PKG_ARCH"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: thysql-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -127,7 +125,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: thysql-*
           merge-multiple: true

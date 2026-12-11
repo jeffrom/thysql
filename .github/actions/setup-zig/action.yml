@@ -1,0 +1,54 @@
+name: Set up Zig
+description: Install Zig and cache its build artifacts
+
+runs:
+  using: composite
+  steps:
+    - name: Install Zig
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=0.17.1
+
+        # SHA-256 checksums from https://ziglang.org/download/index.json
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          macOS/ARM64)
+            platform=aarch64-macos
+            checksum=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+            ;;
+          macOS/X64)
+            platform=x86_64-macos
+            checksum=9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7
+            ;;
+          Linux/ARM64)
+            platform=aarch64-linux
+            checksum=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+            ;;
+          Linux/X64)
+            platform=x86_64-linux
+            checksum=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+            ;;
+          *)
+            echo "Unsupported Zig platform: $RUNNER_OS/$RUNNER_ARCH" >&2
+            exit 1
+            ;;
+        esac
+
+        cd "$RUNNER_TEMP"
+        archive="zig-$platform-$version.tar.xz"
+        curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+          "https://ziglang.org/download/$version/$archive"
+        printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c
+        tar -xf "$archive"
+
+        echo "$RUNNER_TEMP/${archive%.tar.xz}" >> "$GITHUB_PATH"
+        echo "ZIG_GLOBAL_CACHE_DIR=$GITHUB_WORKSPACE/.zig-cache" >> "$GITHUB_ENV"
+        echo "ZIG_LOCAL_CACHE_DIR=$GITHUB_WORKSPACE/.zig-cache" >> "$GITHUB_ENV"
+
+    - name: Cache Zig build artifacts
+      uses: actions/cache@v5
+      with:
+        path: .zig-cache
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('.github/actions/setup-zig/action.yml') }}-${{ github.sha }}
+        restore-keys: |
+          zig-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('.github/actions/setup-zig/action.yml') }}-
