@@ -1,10 +1,10 @@
 cask "thysql" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.4.5"
+  version "0.5.1"
   # tools/update_cask.sh fills these in from the release's SHA256SUMS.
-  sha256 arm:   "5adba6b737c00bdcfb77e7da1a8182e88db884cd4149595f930e042d8ac1441c",
-         intel: "814ce326de6abd3e9a804866d53baf26b20deaecc2a7d02ad42e7677e5433ef0"
+  sha256 arm:   "626dd45decaf20f66914791a0c52b8ab9afae500c88497ee3272ba82e1788cd2",
+         intel: "812c310cd7fa2ea5f464132943cd2087913de3bbba5789be093a0fd42fc3edf6"
 
   url "https://github.com/jeffrom/thysql/releases/download/v#{version}/thysql-#{version}-darwin-#{arch}.tar.gz"
   name "thysql"
