@@ -3,16 +3,18 @@ const Allocator = std.mem.Allocator;
 const ClientCommand = @import("client_command.zig");
 const Options = @import("options.zig");
 
-/// The result format that a statement's `\G` or `\J` terminator asks for. `none` leaves the
-/// format to the output flags.
+/// How a statement ends, when not with the delimiter. `\G` and `\J` ask for a result format.
+/// `\L` asks the prompt to watch the statement, as `\watch` does. `none` leaves the format to the
+/// output flags.
 pub const Terminator = enum {
     none,
     vertical,
     ndjson,
+    watch,
 
     pub fn format(self: Terminator) ?Options.ResultFormat {
         return switch (self) {
-            .none => null,
+            .none, .watch => null,
             .vertical => .vertical,
             .ndjson => .ndjson,
         };
@@ -24,6 +26,7 @@ pub const Terminator = enum {
             .none => null,
             .vertical => "\\G",
             .ndjson => "\\J",
+            .watch => "\\L",
         };
     }
 };
@@ -33,10 +36,42 @@ pub const Query = struct {
     terminator: Terminator,
     /// Line where the statement starts (1-based), for error messages.
     line: usize = 0,
+    /// For `\L`: the rest of its line, trimmed, which should be the interval in seconds. It is
+    /// checked where the statement runs.
+    watch_arg: []const u8 = "",
+
+    /// Appends the text that ends the statement when it is written back out, such as `\G` or
+    /// `\L 5`. False when the delimiter ends it, and nothing was appended.
+    pub fn appendTerminator(self: Query, allocator: Allocator, out: *std.ArrayList(u8)) Allocator.Error!bool {
+        const text = self.terminator.text() orelse return false;
+        try out.appendSlice(allocator, text);
+        if (self.watch_arg.len != 0) {
+            try out.append(allocator, ' ');
+            try out.appendSlice(allocator, self.watch_arg);
+        }
+        return true;
+    }
 };
+
+/// Bytes that cannot follow a `\L` terminator on its line. Each one shows that the `\L` was inside
+/// a quote or a comment, which must close after it, so it is SQL.
+const not_after_watch = "'\"`\\/\n";
+
+/// The `\L` that ends `sql`, and the text after it, when there is one.
+fn watchTerminator(sql: []const u8) ?Query {
+    const at = std.mem.lastIndexOf(u8, sql, "\\L") orelse return null;
+    const arg = sql[at + 2 ..];
+    if (std.mem.indexOfAny(u8, arg, not_after_watch) != null) return null;
+    return .{
+        .sql = std.mem.trim(u8, sql[0..at], " \t\r\n"),
+        .terminator = .watch,
+        .watch_arg = std.mem.trim(u8, arg, " \t\r\n"),
+    };
+}
 
 pub fn parseQueryInput(line: []const u8) Query {
     var sql = std.mem.trim(u8, line, " \t\r\n");
+    if (watchTerminator(sql)) |query| return query;
     var terminator: Terminator = .none;
 
     if (sql.len >= 2 and sql[sql.len - 2] == '\\') {
@@ -130,6 +165,8 @@ pub const Scanner = struct {
         command_line,
         /// A backslash command such as \W at the start of a statement. The line is the statement text, and the newline ends it.
         client_line,
+        /// After a `\L` terminator. The rest of the line is its interval, and the newline ends the statement.
+        watch_line,
     };
 
     const Keyword = struct { text: []const u8, command: Command };
@@ -275,6 +312,11 @@ pub const Scanner = struct {
                     self.state = .normal;
                     return true;
                 }
+                if (byte == 'L') {
+                    try self.buffer.append(allocator, byte);
+                    self.state = .watch_line;
+                    return false;
+                }
                 if (ClientCommand.isShortChar(byte) and self.atBackslashStatementStart()) {
                     // Keep the backslash: the line is the statement text, as in `\P less`.
                     try self.buffer.append(allocator, byte);
@@ -285,7 +327,7 @@ pub const Scanner = struct {
                 self.state = .normal;
                 return self.feedNormal(allocator, byte);
             },
-            .client_line => {
+            .client_line, .watch_line => {
                 if (byte == '\n') {
                     return true;
                 }
@@ -439,7 +481,7 @@ pub const Scanner = struct {
 
     pub fn promptKind(self: *const Scanner) PromptKind {
         return switch (self.state) {
-            .normal, .keyword, .maybe_dash_comment, .dash_pair, .maybe_block_comment, .maybe_command, .line_comment, .command_line, .client_line => if (self.buffer.items.len == 0)
+            .normal, .keyword, .maybe_dash_comment, .dash_pair, .maybe_block_comment, .maybe_command, .line_comment, .command_line, .client_line, .watch_line => if (self.buffer.items.len == 0)
                 .main
             else
                 .continuation,
@@ -494,7 +536,7 @@ pub const Scanner = struct {
                 else => {},
             },
             // Only feed() enters these states, so an editor buffer never reaches them.
-            .keyword, .command_line, .client_line => {},
+            .keyword, .command_line, .client_line, .watch_line => {},
             .maybe_dash_comment => {
                 if (byte == '-') {
                     self.state = .dash_pair;
@@ -866,6 +908,71 @@ test "parse \\G and \\J query terminators" {
     try std.testing.expectEqual(Terminator.none, query.terminator);
     try std.testing.expectEqual(@as(?Options.ResultFormat, null), query.terminator.format());
     try std.testing.expectEqual(@as(?Options.ResultFormat, .ndjson), parseQueryInput("select 1\\J").terminator.format());
+}
+
+test "parse a \\L terminator and the interval after it" {
+    var query = parseQueryInput("select 1 \\L");
+    try std.testing.expectEqualStrings("select 1", query.sql);
+    try std.testing.expectEqual(Terminator.watch, query.terminator);
+    try std.testing.expectEqualStrings("", query.watch_arg);
+    try std.testing.expectEqual(@as(?Options.ResultFormat, null), query.terminator.format());
+
+    query = parseQueryInput("select 1\\L 0.5;  ");
+    try std.testing.expectEqualStrings("select 1", query.sql);
+    try std.testing.expectEqual(Terminator.watch, query.terminator);
+    try std.testing.expectEqualStrings("0.5;", query.watch_arg);
+
+    // A \L in a quote or a comment is SQL: what closes it comes after.
+    for ([_][]const u8{ "select '\\L 5'", "select \"a\\L\"", "select `a\\L`", "select 1 /* \\L */", "select '\\L'\\G" }) |text| {
+        try std.testing.expect(parseQueryInput(text).terminator != .watch);
+    }
+    try std.testing.expectEqual(Terminator.vertical, parseQueryInput("select '\\L'\\G").terminator);
+    // The last \L counts, so one in an earlier literal does not hide it.
+    query = parseQueryInput("select '\\L' \\L 3");
+    try std.testing.expectEqualStrings("select '\\L'", query.sql);
+    try std.testing.expectEqualStrings("3", query.watch_arg);
+}
+
+test "a query writes its terminator back out with the \\L interval" {
+    const allocator = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try std.testing.expect(!try parseQueryInput("select 1").appendTerminator(allocator, &out));
+    try std.testing.expect(try parseQueryInput("select 1\\G").appendTerminator(allocator, &out));
+    try std.testing.expect(try parseQueryInput("select 1 \\L").appendTerminator(allocator, &out));
+    try std.testing.expect(try parseQueryInput("select 1 \\L  5 ").appendTerminator(allocator, &out));
+    try std.testing.expectEqualStrings("\\G\\L\\L 5", out.items);
+}
+
+test "scanner ends a statement at the newline after \\L, which keeps the rest of the line" {
+    var scanner: Scanner = .{};
+    defer scanner.deinit(std.testing.allocator);
+
+    var ended: usize = 0;
+    for ("select 1 \\L 5;\nselect 2;") |byte| {
+        if (try scanner.feed(std.testing.allocator, byte)) {
+            const query = scanner.pendingQuery();
+            if (ended == 0) {
+                try std.testing.expectEqualStrings("select 1", query.sql);
+                try std.testing.expectEqual(Terminator.watch, query.terminator);
+                try std.testing.expectEqualStrings("5;", query.watch_arg);
+            } else {
+                try std.testing.expectEqualStrings("select 2", query.sql);
+                try std.testing.expectEqual(Terminator.none, query.terminator);
+            }
+            ended += 1;
+            scanner.reset();
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), ended);
+
+    // Until the newline, the prompt stays a continuation, and a \L in a quote is SQL.
+    for ("select 1\n\\L") |byte| try std.testing.expect(!try scanner.feed(std.testing.allocator, byte));
+    try std.testing.expectEqual(Scanner.PromptKind.continuation, scanner.promptKind());
+    try std.testing.expect(try scanner.feed(std.testing.allocator, '\n'));
+    try std.testing.expectEqual(Terminator.watch, scanner.pendingQuery().terminator);
+    scanner.reset();
+    try expectStatements(";", "select '\\L';", &.{"select '\\L'"});
 }
 
 test "scanner splits statements outside strings and comments" {

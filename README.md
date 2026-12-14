@@ -460,13 +460,23 @@ at the start of a statement, such as `\P less` on its own line.
   again `s` seconds (default 2, fractions allowed) after each run ends. The first result
   prints at once. After that the whole result prints again only when it changed: a row, the
   row order, a NULL, a column, or for a statement without rows its affected rows and info.
-  Timing alone is not a change, and an unchanged run prints nothing. An error prints once
-  and ends the watch, and Ctrl-C returns to the prompt. Keep the order fixed with
+  Timing alone is not a change, and an unchanged run prints nothing. Each result shown
+  starts with the local date and time. After the first, that line also gives the time since
+  the last change, as in `2026-12-14 14:03:41, 19.4s since the last change`. An error prints
+  once and ends the watch, and Ctrl-C returns to the prompt. Keep the order fixed with
   `ORDER BY`, since a new order counts as a change. This is thysql's own command.
 
   ```text
   thysql> select id, state from jobs where state <> 'done' order by id
       -> \watch 5
+  ```
+- `\L [s]` ends a statement, as `\G` does, and watches it as `\watch [s]` does, so it fits on
+  one line. The rest of the line is the interval. Ending with `\L` alone uses the default of 2
+  seconds. A `\L` inside a quote or a comment is SQL. Like `\watch`, it is interactive only:
+  in batch input it is an error. This is thysql's own terminator.
+
+  ```text
+  thysql> select id, state from jobs where state <> 'done' order by id \L 5
   ```
 - Flags: `--pager[=cmd]`, `--tee=file`, `--show-warnings`. Pager and tee are
   interactive only, as in mysql.cc.
@@ -492,7 +502,7 @@ where id = 7
 ```
 
 Add `;` and press Enter to run it. A statement recalled from before keeps its delimiter,
-or its `\G` or `\J`, so Enter alone runs it again.
+or its `\G`, `\J` or `\L [s]`, so Enter alone runs it again.
 
 ## output formats
 

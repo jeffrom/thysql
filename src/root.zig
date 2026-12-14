@@ -935,9 +935,7 @@ fn formatHistoryEntry(allocator: Allocator, query: Batch.Query, delimiter: []con
     for (query.sql) |byte| {
         try appendHistoryChar(&entry, allocator, byte, &in_string, &escaped);
     }
-    if (query.terminator.text()) |text| {
-        try entry.appendSlice(allocator, text);
-    } else {
+    if (!try query.appendTerminator(allocator, &entry)) {
         try entry.appendSlice(allocator, delimiter);
     }
 
@@ -961,9 +959,7 @@ fn rememberLastQuery(allocator: Allocator, last_query: *std.ArrayList(u8), query
 
     last_query.clearRetainingCapacity();
     try last_query.appendSlice(allocator, query.sql);
-    if (query.terminator.text()) |text| {
-        try last_query.appendSlice(allocator, text);
-    }
+    _ = try query.appendTerminator(allocator, last_query);
 }
 
 fn editorInitialQuery(scanner: *const Batch.Scanner, last_query: *const std.ArrayList(u8)) []const u8 {
@@ -1153,7 +1149,25 @@ fn executeReplQuery(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.
     if (command) |client_command| {
         return try runClientCommand(context.client, context.db, stdout, stdout, null, &context.repl, context.scanner.delimiterText(), context.switcher, client_command);
     }
+    if (query.terminator == .watch) {
+        return try watchStatement(context, stdout, stderr, query);
+    }
     return try executeQuery(context, stdout, stderr, query);
+}
+
+/// A statement ended with `\L [s]`: watches it as `\watch [s]` does. Only a statement typed at the
+/// prompt is watched, since a sourced file would stop there until Ctrl-C.
+fn watchStatement(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query) !bool {
+    if (context.session.depth != 0) {
+        try stdout.writeAll("ERROR: \\L works only on a statement typed at the prompt.\n");
+        return false;
+    }
+    const interval_ns = ClientCommand.watchInterval(query.watch_arg) orelse {
+        try stdout.writeAll(ClientCommand.watch_terminator_usage);
+        return false;
+    };
+    try watchTool(context, stdout, stderr, query, interval_ns);
+    return true;
 }
 
 fn feedInteractiveInput(
@@ -1279,19 +1293,19 @@ fn readOneLine(
     return false;
 }
 
-/// The statement a tool acts on: the pending one, else the last one submitted. `sql` is owned.
+/// The statement a tool acts on: the pending one, else the last one submitted. `text` is owned,
+/// and holds the statement with its `\G`, `\J` or `\L [s]`, if it has one.
 const ToolTarget = struct {
-    sql: []u8,
-    terminator: Batch.Terminator,
+    text: []u8,
     /// True when the statement was pending. It has been taken out of the scanner.
     pending: bool,
 
     fn query(self: *const ToolTarget) Batch.Query {
-        return .{ .sql = self.sql, .terminator = self.terminator };
+        return Batch.parseQueryInput(self.text);
     }
 
     fn deinit(self: *ToolTarget, allocator: Allocator) void {
-        allocator.free(self.sql);
+        allocator.free(self.text);
     }
 };
 
@@ -1301,18 +1315,17 @@ fn takeToolTarget(context: *ReplContext) !?ToolTarget {
     const allocator = context.db.allocator;
     const pending = context.scanner.pendingQuery();
     if (pending.sql.len != 0) {
-        const sql = try allocator.dupe(u8, pending.sql);
+        const text = try allocator.dupe(u8, pending.sql);
         context.scanner.reset();
-        return .{ .sql = sql, .terminator = pending.terminator, .pending = true };
+        return .{ .text = text, .pending = true };
     }
     return recallLastQuery(allocator, context.last_query);
 }
 
-/// A copy of the last statement submitted, with its `\G` or `\J`. Null when there is none.
+/// A copy of the last statement submitted, with its `\G`, `\J` or `\L [s]`. Null when there is none.
 fn recallLastQuery(allocator: Allocator, last_query: *const std.ArrayList(u8)) !?ToolTarget {
     if (last_query.items.len == 0) return null;
-    const last = Batch.parseQueryInput(last_query.items);
-    return .{ .sql = try allocator.dupe(u8, last.sql), .terminator = last.terminator, .pending = false };
+    return .{ .text = try allocator.dupe(u8, last_query.items), .pending = false };
 }
 
 /// Runs a statement tool typed at the prompt. A pending statement that the tool runs becomes the
@@ -1348,12 +1361,18 @@ fn formatTool(context: *ReplContext, stdout: *std.Io.Writer, target: *ToolTarget
     context.next_line = text;
 }
 
-/// The text `\f` puts in the line editor. A recalled statement ends with its `\G` or `\J`, else
-/// with `delimiter`, so Enter alone runs it again. A pending one gets no terminator: the user ends
-/// it as usual, once it is edited.
+/// The text `\f` puts in the line editor. A recalled statement ends with its `\G`, `\J` or
+/// `\L [s]`, else with `delimiter`, so Enter alone runs it again. A pending one gets no terminator:
+/// the user ends it as usual, once it is edited.
 fn formatToolText(allocator: Allocator, target: *const ToolTarget, delimiter: []const u8, lexer: SqlLexer.Options) ![]u8 {
-    const terminator: ?[]const u8 = if (target.pending) null else (target.terminator.text() orelse delimiter);
-    return SqlFormat.editableText(allocator, target.sql, lexer, terminator);
+    const query = target.query();
+    if (target.pending) return SqlFormat.editableText(allocator, query.sql, lexer, null);
+    var terminator: std.ArrayList(u8) = .empty;
+    defer terminator.deinit(allocator);
+    if (!try query.appendTerminator(allocator, &terminator)) {
+        try terminator.appendSlice(allocator, delimiter);
+    }
+    return SqlFormat.editableText(allocator, query.sql, lexer, terminator.items);
 }
 
 /// `\replicas N`: runs the statement once per backend that `attempts` fresh connections reach.
@@ -1496,8 +1515,14 @@ const WatchRunner = struct {
         }
     }
 
-    /// Renders the poll as `executeQuery` renders a statement, in the statement's format.
-    pub fn show(self: *WatchRunner) !void {
+    pub fn now(self: *WatchRunner) i96 {
+        return std.Io.Clock.Timestamp.now(self.context.io, .awake).raw.nanoseconds;
+    }
+
+    /// Renders the poll as `executeQuery` renders a statement, in the statement's format, after a
+    /// line with the time and the time since the last change.
+    pub fn show(self: *WatchRunner, since_ns: ?u64) !void {
+        try Watch.writeStamp(self.stdout, Prompt.clockNow(), since_ns);
         const client = self.context.client;
         const db = self.context.db;
         const format = replFormat(self.context.options, self.query);
@@ -1556,6 +1581,10 @@ fn executeBatchQuery(context: BatchContext, stdout: *std.Io.Writer, stderr: *std
 
     if (ClientCommand.parse(query.sql)) |command| {
         return try runClientCommand(context.client, db, stdout, stderr, query.line, null, context.options.delimiter, context.switcher, command);
+    }
+    if (query.terminator == .watch) {
+        try stderr.print("ERROR: \\L works only at the interactive prompt at line {d}\n", .{query.line});
+        return false;
     }
 
     var exec_result = db.exec(query.sql) catch |err| {
@@ -1947,6 +1976,10 @@ test "history entry keeps vertical and ndjson terminators" {
     }, ";");
     defer std.testing.allocator.free(ndjson);
     try std.testing.expectEqualStrings("select 1\\J", ndjson);
+
+    const watch = try formatHistoryEntry(std.testing.allocator, Batch.parseQueryInput("select 1 \\L 5"), ";");
+    defer std.testing.allocator.free(watch);
+    try std.testing.expectEqualStrings("select 1\\L 5", watch);
 }
 
 test "editor initial query prefers pending input over last query" {
@@ -1984,11 +2017,20 @@ test "\\f recalls a statement with the active delimiter, or with its \\G" {
     const vertical_text = try formatToolText(allocator, &vertical, scanner.delimiterText(), .{});
     defer allocator.free(vertical_text);
     try std.testing.expectEqualStrings("select a\nfrom t\\G", vertical_text);
+
+    try rememberLastQuery(allocator, &last_query, Batch.parseQueryInput("select a from t \\L 0.5"));
+    try std.testing.expectEqualStrings("select a from t\\L 0.5", last_query.items);
+    var watched = (try recallLastQuery(allocator, &last_query)).?;
+    defer watched.deinit(allocator);
+    try std.testing.expectEqualStrings("0.5", watched.query().watch_arg);
+    const watched_text = try formatToolText(allocator, &watched, scanner.delimiterText(), .{});
+    defer allocator.free(watched_text);
+    try std.testing.expectEqualStrings("select a\nfrom t\\L 0.5", watched_text);
 }
 
 test "\\f leaves a pending statement without a terminator" {
     const allocator = std.testing.allocator;
-    var target: ToolTarget = .{ .sql = try allocator.dupe(u8, "select id, name from people where id = 7"), .terminator = .none, .pending = true };
+    var target: ToolTarget = .{ .text = try allocator.dupe(u8, "select id, name from people where id = 7"), .pending = true };
     defer target.deinit(allocator);
     const text = try formatToolText(allocator, &target, ";", .{});
     defer allocator.free(text);

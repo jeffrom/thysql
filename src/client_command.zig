@@ -168,6 +168,19 @@ pub const max_watch_ns: u64 = 24 * 60 * 60 * std.time.ns_per_s;
 const replicas_usage = "\\replicas takes a positive whole number of connection attempts, as in \\replicas 5.\n";
 const watch_usage = "\\watch takes a positive number of seconds, up to a day, as in \\watch 2 or \\watch 0.5.\n";
 const format_usage = "\\f takes no argument.\n";
+/// The message for a `\L` terminator whose interval `watchInterval` refuses.
+pub const watch_terminator_usage = "\\L takes a positive number of seconds, up to a day, as in select 1 \\L 2 or select 1 \\L 0.5.\n";
+
+/// The interval of a `\L` terminator, from the rest of its line: `default_watch_ns` when that is
+/// empty, else seconds as `\watch` takes them. A `;` at the end is ignored. Null when it is wrong.
+pub fn watchInterval(arg: []const u8) ?u64 {
+    var text = std.mem.trim(u8, arg, whitespace);
+    if (text.len > 0 and text[text.len - 1] == ';') {
+        text = std.mem.trimEnd(u8, text[0 .. text.len - 1], whitespace);
+    }
+    if (text.len == 0) return default_watch_ns;
+    return parseSeconds(text);
+}
 
 /// Returns the statement tool that `line` holds, or null when it holds something else. The name is
 /// case-sensitive and must be followed by whitespace or the end. A trailing `;` is ignored, as `parse`
@@ -298,6 +311,17 @@ pub fn renderHelp(out: *std.Io.Writer) !void {
     try out.print("\nStatement tools, on their own line. They use the pending statement, else the last one:\n", .{});
     for (tool_help_items) |item| {
         try out.print("{s: <15}{s}\n", .{ item.usage, item.doc });
+    }
+    try out.print("\nEnd a statement with \\L [s], as in select 1 \\L 5, to watch it as \\watch does.\n", .{});
+}
+
+test "a \\L interval defaults to two seconds and takes seconds as \\watch does" {
+    try std.testing.expectEqual(default_watch_ns, watchInterval("").?);
+    try std.testing.expectEqual(default_watch_ns, watchInterval(" ; ").?);
+    try std.testing.expectEqual(@as(u64, 5 * std.time.ns_per_s), watchInterval("5").?);
+    try std.testing.expectEqual(@as(u64, 500 * std.time.ns_per_ms), watchInterval("0.5;").?);
+    for ([_][]const u8{ "0", "-1", "abc", "2 3", "86401", "5; select 2;" }) |arg| {
+        try std.testing.expectEqual(@as(?u64, null), watchInterval(arg));
     }
 }
 
@@ -460,6 +484,7 @@ test "help lists the statement tools after the client commands" {
     const text = out.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "\\watch [s]     Run the statement every s seconds") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\\replicas N    Run the statement once per backend") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "End a statement with \\L [s]") != null);
 }
 
 test "the format is where completion of \\y starts" {

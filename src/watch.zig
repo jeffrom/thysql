@@ -1,13 +1,14 @@
 //! `\watch`: runs a statement on the current session again and again, and shows its results
 //! only when they change. Each poll stores every result the statement returns, reduces them to
 //! a `Fingerprint`, and renders them only when that differs from the one last shown, so an
-//! unchanged poll prints nothing at all. `run` is the loop. It takes the poll, the display and
+//! unchanged poll prints nothing at all. Each result shown starts with a `writeStamp` line. `run` is the loop. It takes the poll, the display and
 //! the wait from a runner, so it is tested here without a server. src/root.zig has the runner
 //! for the REPL.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Mysql = @import("mysql.zig");
+const Prompt = @import("prompt.zig");
 
 /// A hash of what a poll returned that the user can see: the result-set boundaries, the column
 /// names and types in order, every row in order with NULL told apart from an empty string, each
@@ -141,12 +142,15 @@ pub const Poll = struct {
 ///
 /// - `poll() !?u64`: runs the statement and keeps what it returned. Returns its fingerprint, or
 ///   null after printing an error, which ends the watch.
-/// - `show() !void`: renders what the last poll kept.
+/// - `now() i96`: a monotonic time in nanoseconds.
+/// - `show(since_ns: ?u64) !void`: renders what the last poll kept. `since_ns` is the time since
+///   the result shown before it, or null for the first one.
 /// - `discard() void`: frees what the last poll kept.
 /// - `interrupted() bool`: whether Ctrl-C was pressed.
 /// - `wait(interval_ns) bool`: waits, and returns false when Ctrl-C ends the wait.
 pub fn run(runner: anytype, interval_ns: u64) !void {
     var shown: ?u64 = null;
+    var shown_at: i96 = 0;
     while (true) {
         {
             const fingerprint = (try runner.poll()) orelse return;
@@ -154,12 +158,41 @@ pub fn run(runner: anytype, interval_ns: u64) !void {
             // A Ctrl-C that came after the query ended still ends the watch, without showing it.
             if (runner.interrupted()) return;
             if (shown == null or shown.? != fingerprint) {
-                try runner.show();
+                const now = runner.now();
+                const since_ns: ?u64 = if (shown == null) null else @intCast(@max(0, now - shown_at));
+                try runner.show(since_ns);
                 shown = fingerprint;
+                shown_at = now;
             }
         }
         if (!runner.wait(interval_ns)) return;
     }
+}
+
+/// Writes the line that comes before each result a watch shows: the local date and time, and after
+/// the first result, the time since the one before, as in `2026-12-14 14:03:41, 19.4s since the
+/// last change`.
+pub fn writeStamp(out: *std.Io.Writer, clock: Prompt.Clock, since_ns: ?u64) !void {
+    try out.print("{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ clock.year, clock.month + 1, clock.day, clock.hour, clock.minute, clock.second });
+    if (since_ns) |ns| {
+        try out.writeAll(", ");
+        try writeDuration(out, ns);
+        try out.writeAll(" since the last change");
+    }
+    try out.writeByte('\n');
+}
+
+/// Writes a duration as `19.4s` under a minute, `12m 05s` under an hour, and `3h 02m 05s` after.
+fn writeDuration(out: *std.Io.Writer, ns: u64) !void {
+    const seconds = ns / std.time.ns_per_s;
+    if (seconds < 60) {
+        const tenths = ns % std.time.ns_per_s / (100 * std.time.ns_per_ms);
+        return out.print("{d}.{d}s", .{ seconds, tenths });
+    }
+    if (seconds < 60 * 60) {
+        return out.print("{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
+    }
+    try out.print("{d}h {d:0>2}m {d:0>2}s", .{ seconds / 3600, seconds / 60 % 60, seconds % 60 });
 }
 
 /// True while a watch runs, so that the SIGINT handler records Ctrl-C between queries too.
@@ -239,8 +272,20 @@ const TestRunner = struct {
         return self.current().fingerprint();
     }
 
-    pub fn show(self: *TestRunner) !void {
+    /// Each poll ends a second and a half after the one before.
+    pub fn now(self: *TestRunner) i96 {
+        return @as(i96, @intCast(self.polls)) * 1500 * std.time.ns_per_ms;
+    }
+
+    pub fn show(self: *TestRunner, since_ns: ?u64) !void {
         self.shows += 1;
+        if (since_ns) |ns| {
+            try self.out.writeAll("+");
+            try writeDuration(self.out, ns);
+            try self.out.writeAll("\n");
+        } else {
+            try self.out.writeAll("first\n");
+        }
         const table = self.current();
         for (table.rows) |cells| {
             for (cells) |cell| try self.out.print("|{s}", .{cell orelse "NULL"});
@@ -282,33 +327,56 @@ const table_b: TestTable = .{ .columns = &.{ "id", "name" }, .rows = &.{ &.{ "1"
 const table_empty: TestTable = .{ .columns = &.{ "id", "name" }, .rows = &.{} };
 
 test "watch shows A, A, B, B, empty as three displays, whatever each poll took" {
+    // The time since the last change runs from one display to the next, over the polls between.
     try expectWatch(&.{ table_a, table_a, table_b, table_b, table_empty }, 3,
+        \\first
         \\|1|alice|
         \\|2|bob|
         \\2 rows in set (0.01 sec)
+        \\+3.0s
         \\|1|alice|
         \\|2|carol|
         \\2 rows in set (0.03 sec)
+        \\+3.0s
         \\0 rows in set (0.05 sec)
         \\
     );
 }
 
 test "watch shows an empty first result, and nothing more while it stays empty" {
-    try expectWatch(&.{ table_empty, table_empty }, 1, "0 rows in set (0.01 sec)\n");
+    try expectWatch(&.{ table_empty, table_empty }, 1, "first\n0 rows in set (0.01 sec)\n");
 }
 
 test "watch shows a change in row order" {
     const reversed: TestTable = .{ .columns = &.{ "id", "name" }, .rows = &.{ &.{ "2", "bob" }, &.{ "1", "alice" } } };
     try expectWatch(&.{ table_a, reversed }, 2,
+        \\first
         \\|1|alice|
         \\|2|bob|
         \\2 rows in set (0.01 sec)
+        \\+1.5s
         \\|2|bob|
         \\|1|alice|
         \\2 rows in set (0.02 sec)
         \\
     );
+}
+
+test "the stamp has the local time, and after the first result the time since the last change" {
+    const clock: Prompt.Clock = .{ .year = 2026, .month = 11, .day = 4, .hour = 9, .minute = 3, .second = 7, .weekday = 5 };
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try writeStamp(&out, clock, null);
+    try writeStamp(&out, clock, 19_480 * std.time.ns_per_ms);
+    try writeStamp(&out, clock, (12 * 60 + 5) * std.time.ns_per_s);
+    try writeStamp(&out, clock, (3 * 3600 + 2 * 60 + 5) * std.time.ns_per_s);
+    try std.testing.expectEqualStrings(
+        \\2026-12-04 09:03:07
+        \\2026-12-04 09:03:07, 19.4s since the last change
+        \\2026-12-04 09:03:07, 12m 05s since the last change
+        \\2026-12-04 09:03:07, 3h 02m 05s since the last change
+        \\
+    , out.buffered());
 }
 
 test "watch ends without a display when a poll fails" {
@@ -318,7 +386,10 @@ test "watch ends without a display when a poll fails" {
             self.polls += 1;
             return null;
         }
-        pub fn show(_: *@This()) !void {
+        pub fn now(_: *@This()) i96 {
+            return 0;
+        }
+        pub fn show(_: *@This(), _: ?u64) !void {
             return error.Unexpected;
         }
         pub fn discard(_: *@This()) void {}
@@ -340,7 +411,10 @@ test "watch ends without a display when Ctrl-C came during the poll" {
         pub fn poll(_: *@This()) !?u64 {
             return 1;
         }
-        pub fn show(_: *@This()) !void {
+        pub fn now(_: *@This()) i96 {
+            return 0;
+        }
+        pub fn show(_: *@This(), _: ?u64) !void {
             return error.Unexpected;
         }
         pub fn discard(self: *@This()) void {
