@@ -48,11 +48,21 @@ const Tee = struct {
     writer: std.Io.File.Writer,
 };
 
-const Kept = struct {
+pub const Kept = struct {
     result: Mysql.Result,
     rows: u64,
     /// The field bytes of every row, as counted by `Mysql.countFieldBytes`.
     bytes: u64,
+    shown: Shown,
+};
+
+/// How a kept result set was shown, so `\ids` can show it again the same way.
+pub const Shown = struct {
+    format: Options.ResultFormat,
+    /// True for the result of SHOW CREATE, whose DDL is coloured.
+    show_create: bool = false,
+    elapsed_ns: i96 = 0,
+    warnings: u32 = 0,
 };
 
 pub fn init(allocator: Allocator, io: std.Io, stdout: *std.Io.Writer, batch: bool) Client {
@@ -102,7 +112,7 @@ pub fn teeWriter(self: *Client) ?*std.Io.Writer {
 /// prompt is copied without colour codes, so the file has plain text.
 pub fn echoInput(self: *Client, prompt: []const u8, line: []const u8) void {
     const tee = self.teeWriter() orelse return;
-    Prompt.writeWithoutCsi(tee, prompt) catch {};
+    Prompt.writeWithoutEscapes(tee, prompt) catch {};
     tee.writeAll(line) catch {};
     tee.writeAll("\n") catch {};
 }
@@ -200,7 +210,7 @@ pub fn configureClipboard(self: *Client, options: *const Options.Options, env: *
 /// Decides whether `yank` keeps a result set that is about to be rendered. The one kept before
 /// is freed, so only the last result set is kept. Returns true when the client now owns `result`,
 /// so the caller must not free it. A result over clipboard-max-bytes is not kept.
-pub fn keepResult(self: *Client, result: Mysql.Result) bool {
+pub fn keepResult(self: *Client, result: Mysql.Result, shown: Shown) bool {
     self.dropLastResult();
     if (self.clipboard_max_bytes == 0) {
         return false;
@@ -210,7 +220,7 @@ pub fn keepResult(self: *Client, result: Mysql.Result) bool {
         self.last_too_large = true;
         return false;
     }
-    self.last_result = .{ .result = result, .rows = Mysql.resultRows(result), .bytes = bytes };
+    self.last_result = .{ .result = result, .rows = Mysql.resultRows(result), .bytes = bytes, .shown = shown };
     return true;
 }
 
@@ -223,6 +233,7 @@ fn dropLastResult(self: *Client) void {
 }
 
 /// `yank [format]`: copies the last result set to the clipboard, in `arg` or the clipboard format.
+/// `yank <row> <column>` copies one value, whole, as `copyCell` says.
 /// Batch input has no clipboard, as it has no pager or tee file.
 pub fn cmdYank(self: *Client, out: *std.Io.Writer, arg: []const u8) !void {
     if (self.batch) {
@@ -232,6 +243,10 @@ pub fn cmdYank(self: *Client, out: *std.Io.Writer, arg: []const u8) !void {
         try out.print("Clipboard copy is off, because clipboard-max-bytes is 0.\n", .{});
         return;
     }
+    const first_end = std.mem.indexOfAny(u8, arg, " \t") orelse arg.len;
+    if (std.fmt.parseUnsigned(u64, arg[0..first_end], 10)) |row| {
+        return self.copyCell(out, row, std.mem.trim(u8, arg[first_end..], " \t"));
+    } else |_| {}
     var format = self.clipboard_format;
     if (arg.len > 0) {
         format = std.meta.stringToEnum(Options.ResultFormat, arg) orelse {
@@ -239,14 +254,7 @@ pub fn cmdYank(self: *Client, out: *std.Io.Writer, arg: []const u8) !void {
             return;
         };
     }
-    const kept = self.last_result orelse {
-        if (self.last_too_large) {
-            try out.print("The last result set is over clipboard-max-bytes, so it was not kept.\n", .{});
-        } else {
-            try out.print("No result set to copy.\n", .{});
-        }
-        return;
-    };
+    const kept = try self.keptForYank(out) orelse return;
 
     var text: std.Io.Writer.Allocating = .init(self.allocator);
     defer text.deinit();
@@ -264,9 +272,64 @@ pub fn cmdYank(self: *Client, out: *std.Io.Writer, arg: []const u8) !void {
             try writeSize(out, bytes.len);
             try out.print(").\n", .{});
         },
+        else => |outcome| try self.reportFailedCopy(out, outcome, bytes.len),
+    }
+}
+
+/// `yank <row> <column>`: copies one value of the last result set, whole and unescaped, such as a
+/// UUID that the table shows shortened. The row counts from 1. The column is a name or a number
+/// counted from 1. A binary value is copied as hex, as the table shows it.
+fn copyCell(self: *Client, out: *std.Io.Writer, row: u64, column: []const u8) !void {
+    if (column.len == 0) {
+        try out.print("Usage: \\y <row> <column>, where the column is a name or a number.\n", .{});
+        return;
+    }
+    const kept = try self.keptForYank(out) orelse return;
+    const found = try Mysql.findCell(self.allocator, kept.result, row, column);
+    const bytes = switch (found) {
+        .text => |text| text,
+        .null_value => {
+            try out.print("Row {d}, column {s} is NULL. Nothing copied.\n", .{ row, column });
+            return;
+        },
+        .no_row => {
+            try out.print("No row {d}: the last result set has {d} row{s}.\n", .{ row, kept.rows, if (kept.rows == 1) "" else "s" });
+            return;
+        },
+        .no_column => {
+            try out.print("No column {s} in the last result set.\n", .{column});
+            return;
+        },
+    };
+    defer self.allocator.free(bytes);
+
+    switch (try Clipboard.copy(self.io, self.clipboard, self.stdout, bytes)) {
+        .copied => {
+            try out.print("Copied row {d}, column {s} to the clipboard (", .{ row, column });
+            try writeSize(out, bytes.len);
+            try out.print(").\n", .{});
+        },
+        else => |outcome| try self.reportFailedCopy(out, outcome, bytes.len),
+    }
+}
+
+/// The result set kept for `yank`, or null after saying why there is none.
+fn keptForYank(self: *Client, out: *std.Io.Writer) !?Kept {
+    if (self.last_result) |kept| return kept;
+    if (self.last_too_large) {
+        try out.print("The last result set is over clipboard-max-bytes, so it was not kept.\n", .{});
+    } else {
+        try out.print("No result set to copy.\n", .{});
+    }
+    return null;
+}
+
+fn reportFailedCopy(self: *Client, out: *std.Io.Writer, outcome: Clipboard.Outcome, len: usize) !void {
+    switch (outcome) {
+        .copied => unreachable,
         .too_large => try out.print(
             "Not copied: {d} bytes is more than osc52-max-bytes ({d}). Set clipboard-command to copy it.\n",
-            .{ bytes.len, self.clipboard.osc52_max_bytes },
+            .{ len, self.clipboard.osc52_max_bytes },
         ),
         .failed => |backend| try out.print("Copy with {s} failed.\n", .{backend.name()}),
     }
@@ -341,7 +404,7 @@ pub const Mirror = struct {
                 try self.primary.writeAll(bytes);
                 if (self.client.teeWriter()) |tee| {
                     // Colour is for the terminal only, so the tee file gets the text without it.
-                    Prompt.writeWithoutCsi(tee, bytes) catch {};
+                    Prompt.writeWithoutEscapes(tee, bytes) catch {};
                 }
                 consumed += bytes.len;
             }

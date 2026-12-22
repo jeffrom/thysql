@@ -173,3 +173,118 @@ class ClipboardTests(E2ETestCase):
                 text = self.run_line(session, server, "\\y")
                 self.assertIn("Copy with clipboard-command failed.", text)
                 self.finish(session)
+
+    UUID_A = "0193b4c2-7e1a-7c3f-9a2d-5f8e1b6c4d27"
+    UUID_B = "0193b4c2-7e1b-7a01-b3c4-2e9f0a7d1c88"
+
+    def select_uuids(self):
+        return f"select '{self.UUID_A}' as id, 'alpha' as name union all select '{self.UUID_B}', 'bravo';"
+
+    def test_uuid_columns_are_shortened_and_link_to_the_whole_value(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                session = self.start(server)
+                text = self.run_line(session, server, self.select_uuids())
+                self.assertIn("…4d27\x1b]8;;\x1b\\ | alpha |", text)
+                self.assertIn(f"\x1b]8;;{self.UUID_B}\x1b\\…1c88", text)
+                self.finish(session)
+
+    def test_mixed_and_binary_uuid_columns_are_shortened(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                path = self.copy_file(server)
+                self.write_copy_command(self.copy_to(path))
+                session = self.start(server)
+                sql = (
+                    f"select '{self.UUID_A}' as id, unhex('01A29EEAB7D68000FF1038983AAA57EB') as rid "
+                    "union all select '871', unhex('01A29EEAB7D68001FF1057FD8CA61B99');"
+                )
+                text = self.run_line(session, server, sql)
+                self.assertIn("\u20264d27\x1b]8;;\x1b\\ |", text)
+                self.assertIn("| 871   |", text)
+                self.assertIn("\x1b]8;;0x01A29EEAB7D68000FF1038983AAA57EB\x1b\\\u202657EB", text)
+
+                self.run_line(session, server, "\\y 2 rid")
+                self.assertEqual(self.read_copy(path), "0x01A29EEAB7D68001FF1057FD8CA61B99")
+                self.finish(session)
+
+    def test_uuid_display_head_tail_and_full(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                session = self.start(server, extra=["--uuid-display=head-tail"])
+                text = self.run_line(session, server, self.select_uuids())
+                self.assertIn("0193…4d27", text)
+                self.finish(session)
+
+                session = self.start(server, extra=["--uuid-display=full"])
+                text = self.run_line(session, server, self.select_uuids())
+                self.assertIn(f"| {self.UUID_A} | alpha |", text)
+                self.assertNotIn("…", text)
+                self.finish(session)
+
+    def test_ids_prints_the_last_result_again_without_running_it(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                session = self.start(server)
+                text = self.run_line(session, server, "\\ids")
+                self.assertIn("No result set to print again.", text)
+                text = self.run_line(session, server, "\\ids wide")
+                self.assertIn("\\ids takes short, head-tail or full, as in \\ids full.", text)
+
+                sql = f"select '{self.UUID_A}' as id, now(6) as at"
+                text = self.run_line(session, server, sql + ";")
+                self.assertIn("…4d27", text)
+                at = re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}", text).group(0)
+
+                # The same row comes back, so the statement did not run again.
+                text = self.run_line(session, server, "\\ids")
+                self.assertIn(f"| {self.UUID_A} | {at} |", text)
+                text = self.run_line(session, server, "\\ids head-tail")
+                self.assertIn(f"0193…4d27\x1b]8;;\x1b\\ | {at} |", text)
+
+                # A vertical result is printed vertically again.
+                self.run_line(session, server, sql + "\\G")
+                text = self.run_line(session, server, "\\ids")
+                self.assertIn(f"id: {self.UUID_A}", text)
+
+                # The style lasts for one result only.
+                text = self.run_line(session, server, sql + ";")
+                self.assertIn("…4d27", text)
+                self.finish(session)
+
+    def test_ids_runs_a_pending_statement_with_the_style(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                session = self.start(server, extra=["--uuid-display=head-tail"])
+                session.send(f"select '{self.UUID_A}' as id" + ENTER)
+                session.expect("->")
+                text = self.run_line(session, server, "\\ids short")
+                self.assertIn("…4d27\x1b]8;;\x1b\\ |", text)
+                self.assertNotIn("0193…", text)
+                text = self.run_line(session, server, self.select_uuids())
+                self.assertIn("0193…4d27", text)
+                self.finish(session)
+
+    def test_yank_row_and_column_copies_one_whole_value(self):
+        for server in self.each_server():
+            with self.subTest(server=server.name):
+                path = self.copy_file(server)
+                self.write_copy_command(self.copy_to(path))
+                session = self.start(server)
+                self.run_line(session, server, self.select_uuids())
+
+                text = self.run_line(session, server, "\\y 2 id")
+                self.assertIn("Copied row 2, column id to the clipboard (36 bytes).", text)
+                self.assertEqual(self.read_copy(path), self.UUID_B)
+
+                text = self.run_line(session, server, "yank 1 2")
+                self.assertIn("Copied row 1, column 2 to the clipboard (5 bytes).", text)
+                self.assertEqual(self.read_copy(path), "alpha")
+
+                text = self.run_line(session, server, "\\y 3 id")
+                self.assertIn("No row 3: the last result set has 2 rows.", text)
+                text = self.run_line(session, server, "\\y 1 nope")
+                self.assertIn("No column nope in the last result set.", text)
+                text = self.run_line(session, server, "\\y 1")
+                self.assertIn("Usage: \\y <row> <column>", text)
+                self.finish(session)

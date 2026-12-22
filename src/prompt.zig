@@ -246,9 +246,10 @@ pub fn builtinPrompt(allocator: Allocator, facts: ConnectionFacts, color: ?Color
     return out.toOwnedSliceSentinel(0);
 }
 
-/// Writes `text` without its CSI sequences, such as the colour codes of a prompt, so the tee
-/// file gets the plain text. Other bytes, including a lone ESC, are written as they are.
-pub fn writeWithoutCsi(out: *std.Io.Writer, text: []const u8) !void {
+/// Writes `text` without its CSI sequences, such as the colour codes of a prompt, and without its
+/// OSC sequences, such as the hyperlinks on shortened UUIDs, so the tee file gets the plain text.
+/// Other bytes, including a lone ESC, are written as they are.
+pub fn writeWithoutEscapes(out: *std.Io.Writer, text: []const u8) !void {
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
@@ -256,6 +257,22 @@ pub fn writeWithoutCsi(out: *std.Io.Writer, text: []const u8) !void {
             var end = index + 2;
             while (end < text.len and text[end] < 0x40) : (end += 1) {}
             index = @min(end + 1, text.len);
+            continue;
+        }
+        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == ']') {
+            // An OSC sequence ends with BEL or with ST (ESC \).
+            var end = index + 2;
+            while (end < text.len) : (end += 1) {
+                if (text[end] == 0x07) {
+                    end += 1;
+                    break;
+                }
+                if (text[end] == 0x1b and end + 1 < text.len and text[end + 1] == '\\') {
+                    end += 2;
+                    break;
+                }
+            }
+            index = end;
             continue;
         }
         try out.writeByte(text[index]);
@@ -454,13 +471,24 @@ test "builtin prompt: colour codes are the 8 ANSI foregrounds and their bright f
     try std.testing.expectEqual(@as(u8, 97), Color.bright_white.code());
 }
 
-test "writeWithoutCsi drops colour codes and keeps the other bytes" {
+test "writeWithoutEscapes drops colour codes and keeps the other bytes" {
     var buffer: [64]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buffer);
-    try writeWithoutCsi(&out, "\x1b[96m[main/ro]\x1b[0m app> ");
+    try writeWithoutEscapes(&out, "\x1b[96m[main/ro]\x1b[0m app> ");
     try std.testing.expectEqualStrings("[main/ro] app> ", out.buffered());
 
     out = .fixed(&buffer);
-    try writeWithoutCsi(&out, "a\x1b\\b\x1b[1;31;4m\x1b");
+    try writeWithoutEscapes(&out, "a\x1b\\b\x1b[1;31;4m\x1b");
     try std.testing.expectEqualStrings("a\x1b\\b\x1b", out.buffered());
+}
+
+test "writeWithoutEscapes drops OSC 8 hyperlinks and keeps their text" {
+    var buffer: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try writeWithoutEscapes(&out, "| \x1b]8;;0193-full\x1b\\\u{2026}4d27\x1b]8;;\x1b\\ |");
+    try std.testing.expectEqualStrings("| \u{2026}4d27 |", out.buffered());
+
+    out = .fixed(&buffer);
+    try writeWithoutEscapes(&out, "\x1b]0;title\x07after");
+    try std.testing.expectEqualStrings("after", out.buffered());
 }

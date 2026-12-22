@@ -3,6 +3,7 @@
 //! REPL input both run what it returns, from src/root.zig.
 
 const std = @import("std");
+const UuidDisplay = @import("uuid_display.zig");
 
 pub const Kind = enum {
     quit,
@@ -153,6 +154,9 @@ pub const Tool = union(enum) {
     /// `\watch [seconds]`: run the statement, then again each interval, printing changed results.
     /// The interval is in nanoseconds.
     watch: u64,
+    /// `\ids [short|head-tail|full]`: show UUIDs in this style, `full` when none is given, for the
+    /// pending statement, which it runs, else for the last result set, which it prints again.
+    ids: UuidDisplay.Mode,
 };
 
 pub const ToolParse = union(enum) {
@@ -168,6 +172,7 @@ pub const max_watch_ns: u64 = 24 * 60 * 60 * std.time.ns_per_s;
 const replicas_usage = "\\replicas takes a positive whole number of connection attempts, as in \\replicas 5.\n";
 const watch_usage = "\\watch takes a positive number of seconds, up to a day, as in \\watch 2 or \\watch 0.5.\n";
 const format_usage = "\\f takes no argument.\n";
+const ids_usage = "\\ids takes short, head-tail or full, as in \\ids full.\n";
 /// The message for a `\L` terminator whose interval `watchInterval` refuses.
 pub const watch_terminator_usage = "\\L takes a positive number of seconds, up to a day, as in select 1 \\L 2 or select 1 \\L 0.5.\n";
 
@@ -207,6 +212,11 @@ pub fn parseTool(line: []const u8) ?ToolParse {
         if (arg.len == 0) return .{ .tool = .{ .watch = default_watch_ns } };
         const interval = parseSeconds(arg) orelse return .{ .invalid = watch_usage };
         return .{ .tool = .{ .watch = interval } };
+    }
+    if (std.mem.eql(u8, name, "ids")) {
+        if (arg.len == 0) return .{ .tool = .{ .ids = .full } };
+        const mode = UuidDisplay.Mode.parse(arg) orelse return .{ .invalid = ids_usage };
+        return .{ .tool = .{ .ids = mode } };
     }
     return null;
 }
@@ -292,12 +302,13 @@ pub const help_items = [_]struct { name: []const u8, char: u8, doc: []const u8 }
     .{ .name = "tee", .char = 'T', .doc = "Set outfile [to_outfile]. Append everything into given outfile." },
     .{ .name = "use", .char = 'u', .doc = "Use another database. Takes database name as argument." },
     .{ .name = "warnings", .char = 'W', .doc = "Show warnings after every statement." },
-    .{ .name = "yank", .char = 'y', .doc = "Copy the last result set to the clipboard. Optional format argument." },
+    .{ .name = "yank", .char = 'y', .doc = "Copy the last result set to the clipboard. Optional format, or a row and column for one value." },
 };
 
 /// Lines for the statement tools in `help`, after mysql.cc's list. `name` is what follows the backslash.
 pub const tool_help_items = [_]struct { name: []const u8, usage: []const u8, doc: []const u8 }{
     .{ .name = "f", .usage = "\\f", .doc = "Put the statement, formatted, in the line editor to change and run." },
+    .{ .name = "ids", .usage = "\\ids [style]", .doc = "Print the last result again, or run the statement, with UUIDs short, head-tail or full (default)." },
     .{ .name = "replicas", .usage = "\\replicas N", .doc = "Run the statement once per backend that N fresh connections reach." },
     .{ .name = "watch", .usage = "\\watch [s]", .doc = "Run the statement every s seconds (default 2) and print each change." },
 };
@@ -469,6 +480,13 @@ test "statement tools reject bad arguments with a message" {
         try std.testing.expectEqualStrings(watch_usage, parseTool(line).?.invalid);
     }
     try std.testing.expectEqualStrings(format_usage, parseTool("\\f now").?.invalid);
+    try std.testing.expectEqual(UuidDisplay.Mode.full, parseTool("\\ids").?.tool.ids);
+    try std.testing.expectEqual(UuidDisplay.Mode.short, parseTool("\\ids short;").?.tool.ids);
+    try std.testing.expectEqual(UuidDisplay.Mode.head_tail, parseTool("  \\ids head-tail ").?.tool.ids);
+    for ([_][]const u8{ "\\ids Full", "\\ids head_tail", "\\ids full short" }) |line| {
+        try std.testing.expectEqualStrings(ids_usage, parseTool(line).?.invalid);
+    }
+    try std.testing.expectEqual(@as(?ToolParse, null), parseTool("\\idsfull"));
 }
 
 test "other lines are not statement tools" {

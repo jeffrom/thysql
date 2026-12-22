@@ -30,6 +30,7 @@ const ChildEnvironment = @import("child_environment.zig");
 const ProgramResume = @import("program_resume.zig");
 const ConfigFile = @import("config_file.zig");
 const Watch = @import("watch.zig");
+const UuidDisplay = @import("uuid_display.zig");
 pub const Unicode = @import("unicode.zig");
 
 /// Settings and state that only the interactive client has. Batch input runs without
@@ -55,6 +56,11 @@ const Repl = struct {
     theme: replete.Theme = Theme.default,
     /// The line editor that draws with `theme`, once it is set up. `applyTheme` keeps the two in step.
     readline: ?*Readline.Session = null,
+    /// How table and vertical results show UUID columns, from `uuid-display`. Full when stdout is
+    /// not a terminal, so redirected output keeps whole values.
+    uuid_display: UuidDisplay.Mode = .full,
+    /// Stdout is a terminal, so a result that goes straight to it may carry OSC 8 hyperlinks.
+    stdout_is_tty: bool = false,
 };
 
 /// What `\C` needs to open another saved connection. runREPL makes one for the session. The
@@ -673,7 +679,7 @@ fn replFormat(options: *const Options.Options, query: Batch.Query) Options.Resul
 fn renderResult(
     client: *Client,
     repl: *const Repl,
-    sql: []const u8,
+    show_create: bool,
     result: [*c]C.struct_st_mysql_res,
     format: Options.ResultFormat,
     render_options: Mysql.RenderOptions,
@@ -690,11 +696,17 @@ fn renderResult(
         // The DDL of a SHOW CREATE statement is coloured only when it goes straight to a colour
         // terminal: a pager may not pass escape sequences through, and the tee copy has them stripped.
         const highlighter: SqlHighlight.Highlighter = .{ .lexer = repl.syntax.lexer, .theme = repl.theme };
-        const colour = repl.use_color and !sink.isPiped() and SqlHighlight.Highlighter.isShowCreate(sql, repl.syntax.lexer);
+        const colour = repl.use_color and !sink.isPiped() and show_create;
         const highlight: ?*const SqlHighlight.Highlighter = if (colour) &highlighter else null;
+        // A pager may not pass the OSC 8 links through, so they go only straight to a terminal.
+        const display: Mysql.Display = .{
+            .allocator = client.allocator,
+            .uuid = repl.uuid_display,
+            .links = repl.stdout_is_tty and !sink.isPiped(),
+        };
         const rendered = switch (format) {
-            .table => Mysql.render_result_timed_with_warnings(out, result, elapsed_ns, warnings),
-            .vertical => Mysql.render_result_vertical_timed_highlighted(out, result, elapsed_ns, warnings, highlight),
+            .table => Mysql.render_result_timed_display(out, result, elapsed_ns, warnings, display),
+            .vertical => Mysql.render_result_vertical_timed_highlighted(out, result, elapsed_ns, warnings, highlight, display),
             .tab => renderTabResult(out, result, render_options, elapsed_ns, warnings),
             .json, .ndjson, .csv => Mysql.renderResultAs(out, result, format, render_options),
         };
@@ -710,6 +722,11 @@ fn renderResult(
         .json, .ndjson, .csv => try Mysql.render_result_footer(stderr, result, elapsed_ns, warnings),
         .table, .tab, .vertical => {},
     }
+}
+
+/// True when `sql` is a SHOW CREATE statement, whose DDL `renderResult` colours.
+fn isShowCreate(repl: *const Repl, sql: []const u8) bool {
+    return SqlHighlight.Highlighter.isShowCreate(sql, repl.syntax.lexer);
 }
 
 /// Tab output with its footer, both through the pager, as table output has.
@@ -796,11 +813,12 @@ fn executeQuery(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.W
         const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(context.io, .awake)).raw.nanoseconds;
         switch (exec_result) {
             .result => |result| {
-                // `yank` keeps the last result set, so only the others are freed here.
-                const kept = client.keepResult(result);
-                defer if (!kept) Mysql.freeResult(result);
                 warnings = db.warningCount();
-                try renderResult(client, &context.repl, query.sql, result, format, render_options, stderr, elapsed_ns, warnings);
+                const show_create = isShowCreate(&context.repl, query.sql);
+                // `yank` and `\ids` keep the last result set, so only the others are freed here.
+                const kept = client.keepResult(result, .{ .format = format, .show_create = show_create, .elapsed_ns = elapsed_ns, .warnings = warnings });
+                defer if (!kept) Mysql.freeResult(result);
+                try renderResult(client, &context.repl, show_create, result, format, render_options, stderr, elapsed_ns, warnings);
                 try annotateExplain(context, stdout, query.sql, result);
             },
             .ok => |ok| {
@@ -1332,10 +1350,14 @@ fn recallLastQuery(allocator: Allocator, last_query: *const std.ArrayList(u8)) !
 /// last statement and goes into the history, as one ended with the delimiter does.
 fn runTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, tool: ClientCommand.Tool) !void {
     const allocator = context.db.allocator;
+    // `\ids` with nothing pending prints the last result set again instead of running anything.
+    if (tool == .ids and context.scanner.pendingQuery().sql.len == 0) {
+        return idsReshow(context, stdout, stderr, tool.ids);
+    }
     var target = (try takeToolTarget(context)) orelse {
         try stdout.writeAll(switch (tool) {
             .format => "No statement to format. Type one first.\n",
-            .replicas, .watch => "No statement to run. Type one first.\n",
+            .replicas, .watch, .ids => "No statement to run. Type one first.\n",
         });
         return;
     };
@@ -1348,7 +1370,46 @@ fn runTool(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer
         .format => try formatTool(context, stdout, &target),
         .replicas => |attempts| try replicasTool(context, stdout, stderr, target.query(), attempts),
         .watch => |interval_ns| try watchTool(context, stdout, stderr, target.query(), interval_ns),
+        .ids => |mode| try idsRun(context, stdout, stderr, target.query(), mode),
     }
+}
+
+/// `\ids` on a pending statement: runs it as if it were ended there, with UUIDs in `mode`.
+fn idsRun(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, query: Batch.Query, mode: UuidDisplay.Mode) !void {
+    const saved = context.repl.uuid_display;
+    context.repl.uuid_display = mode;
+    defer context.repl.uuid_display = saved;
+    if (query.terminator == .watch) {
+        _ = try watchStatement(context, stdout, stderr, query);
+    } else {
+        _ = try executeQuery(context, stdout, stderr, query);
+    }
+}
+
+/// `\ids` with nothing pending: prints the last result set again, as it was shown but with UUIDs in
+/// `mode`. Nothing runs, so the rows are the same and a write is not repeated.
+fn idsReshow(context: *ReplContext, stdout: *std.Io.Writer, stderr: *std.Io.Writer, mode: UuidDisplay.Mode) !void {
+    const client = context.client;
+    const kept = client.last_result orelse {
+        try stdout.writeAll(if (client.last_too_large)
+            "The last result set is over clipboard-max-bytes, so it was not kept to print again.\n"
+        else
+            "No result set to print again.\n");
+        return;
+    };
+    const saved = context.repl.uuid_display;
+    context.repl.uuid_display = mode;
+    defer context.repl.uuid_display = saved;
+    const shown = kept.shown;
+    const render_options: Mysql.RenderOptions = .{
+        .allocator = context.db.allocator,
+        .column_names = context.options.showColumnNames(shown.format),
+        .raw = context.options.raw,
+        .stderr = stderr,
+        .pretty = shown.format == .json,
+    };
+    Mysql.rewindResult(kept.result);
+    try renderResult(client, &context.repl, shown.show_create, kept.result, shown.format, render_options, stderr, shown.elapsed_ns, shown.warnings);
 }
 
 /// `\f`: puts the statement, formatted, in the line editor for the next read. Nothing runs until
@@ -1442,7 +1503,7 @@ const SampleQuery = struct {
                 .result => |result| {
                     defer Mysql.freeResult(result);
                     warnings = db.warningCount();
-                    try renderResult(context.client, &context.repl, sql, result, format, render_options, self.stderr, elapsed_ns, warnings);
+                    try renderResult(context.client, &context.repl, isShowCreate(&context.repl, sql), result, format, render_options, self.stderr, elapsed_ns, warnings);
                 },
                 .ok => |ok| {
                     warnings = ok.warnings;
@@ -1537,8 +1598,9 @@ const WatchRunner = struct {
             .result => |*stored| {
                 const result = stored.result.?;
                 // `yank` keeps the last result set shown, which then belongs to the client.
-                if (client.keepResult(result)) stored.result = null;
-                try renderResult(client, &self.context.repl, self.query.sql, result, format, render_options, self.stderr, self.elapsed_ns, stored.warnings);
+                const show_create = isShowCreate(&self.context.repl, self.query.sql);
+                if (client.keepResult(result, .{ .format = format, .show_create = show_create, .elapsed_ns = self.elapsed_ns, .warnings = stored.warnings })) stored.result = null;
+                try renderResult(client, &self.context.repl, show_create, result, format, render_options, self.stderr, self.elapsed_ns, stored.warnings);
             },
             .ok => |ok| try Mysql.render_ok_timed(self.stdout, ok, self.elapsed_ns),
         };
@@ -1836,6 +1898,8 @@ pub fn runREPL(
         .connection_color = switcher.selection.promptColor(),
         .use_color = use_color,
         .theme = themeFor(&switcher, theme_choice),
+        .uuid_display = if (stdout_is_tty) options.uuid_display else .full,
+        .stdout_is_tty = stdout_is_tty,
     };
 
     // The line editor draws on stdout directly, not through the tee Mirror: its redraws are terminal
@@ -2122,6 +2186,7 @@ test {
         @import("syntax.zig"),
         @import("theme.zig"),
         @import("unicode.zig"),
+        @import("uuid_display.zig"),
         @import("watch.zig"),
     };
 }

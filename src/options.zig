@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Batch = @import("batch.zig");
 const OptionFile = @import("option_file.zig");
 const Theme = @import("theme.zig");
+const UuidDisplay = @import("uuid_display.zig");
 
 pub const Error = error{
     MissingOptionValue,
@@ -23,6 +24,7 @@ pub const Error = error{
     InvalidBoolValue,
     InvalidResultFormat,
     InvalidSize,
+    InvalidUuidDisplay,
     DefaultsOptionMisplaced,
     OutOfMemory,
 };
@@ -88,6 +90,7 @@ pub const Id = enum {
     clipboard_format,
     clipboard_max_bytes,
     osc52_max_bytes,
+    uuid_display,
     raw,
     silent,
     skip_column_names,
@@ -164,6 +167,7 @@ pub const specs = [_]Spec{
     .{ .id = .clipboard_format, .long = "clipboard-format", .arg = .required, .arg_name = "format", .group = .output, .help = "Format \\y uses when none is given. Defaults to tab." },
     .{ .id = .clipboard_max_bytes, .long = "clipboard-max-bytes", .arg = .required, .arg_name = "size", .group = .output, .help = "Largest result that \\y keeps, such as 64M. 0 turns \\y off. Defaults to 64M." },
     .{ .id = .osc52_max_bytes, .long = "osc52-max-bytes", .arg = .required, .arg_name = "size", .group = .output, .help = "Largest copy sent with the OSC 52 escape, which terminals may cut short. Defaults to 100000." },
+    .{ .id = .uuid_display, .long = "uuid-display", .arg = .required, .arg_name = "style", .group = .output, .help = "How the REPL shows UUID columns in table and vertical results: short, head-tail or full. Defaults to short." },
     .{ .id = .pager, .long = "pager", .arg = .optional, .arg_name = "command", .group = .output, .help = "Print results through this shell command. With no command, uses $PAGER. Interactive only." },
     .{ .id = .tee, .long = "tee", .arg = .required, .arg_name = "file", .group = .output, .help = "Append all output to this file. Interactive only." },
     .{ .id = .show_warnings, .long = "show-warnings", .group = .output, .help = "Show warnings after every statement." },
@@ -261,6 +265,8 @@ pub const Options = struct {
     clipboard_max_bytes: u64 = 64 * 1024 * 1024,
     /// The largest copy sent with OSC 52, which many terminals cut short.
     osc52_max_bytes: u64 = 100_000,
+    /// How the REPL shows UUID columns in table and vertical results.
+    uuid_display: UuidDisplay.Mode = .short,
     raw: bool = false,
     column_names: bool = true,
     /// Number of explicit -s flags.
@@ -848,6 +854,7 @@ fn apply(allocator: Allocator, options: *Options, id: Id, value: ?[]const u8) Er
         .clipboard_format => options.clipboard_format = try resultFormatValue(value),
         .clipboard_max_bytes => options.clipboard_max_bytes = try sizeValue(value),
         .osc52_max_bytes => options.osc52_max_bytes = try sizeValue(value),
+        .uuid_display => options.uuid_display = UuidDisplay.Mode.parse(try requiredValue(value)) orelse return Error.InvalidUuidDisplay,
         .raw => options.raw = true,
         .silent => options.silent +|= 1,
         .skip_column_names => options.column_names = false,
@@ -882,6 +889,7 @@ pub fn renderError(out: *std.Io.Writer, err: Error) !void {
         Error.InvalidResultFormat => "Invalid result format. Expected table, tab, vertical, json, ndjson, or csv.",
         Error.InvalidTheme => "Invalid theme. Expected " ++ Theme.valid_names ++ ".",
         Error.InvalidSize => "Invalid size. Expected a byte count with an optional K, M, or G suffix.",
+        Error.InvalidUuidDisplay => "Invalid uuid-display. Expected short, head-tail, or full.",
         Error.DefaultsOptionMisplaced => "--no-defaults, --defaults-file, --defaults-extra-file, and --print-defaults must be the first arguments, each at most once.",
         Error.OutOfMemory => "Out of memory.",
     };
@@ -1248,6 +1256,29 @@ test "clipboard and OSC 52 options have defaults and take sizes and formats" {
     try std.testing.expectError(Error.InvalidSize, parse(std.testing.allocator, &bad_size, &env));
     const bad_format = [_][]const u8{ "thysql", "--clipboard-format=xml" };
     try std.testing.expectError(Error.InvalidResultFormat, parse(std.testing.allocator, &bad_format, &env));
+}
+
+test "uuid-display defaults to short and takes head-tail and full from flags and files" {
+    var env = testEnv();
+    defer env.deinit();
+
+    const plain = [_][]const u8{"thysql"};
+    var defaults = try parse(std.testing.allocator, &plain, &env);
+    defer defaults.deinit(std.testing.allocator);
+    try std.testing.expectEqual(UuidDisplay.Mode.short, defaults.uuid_display);
+
+    const flag = [_][]const u8{ "thysql", "--uuid-display=head-tail" };
+    var from_flag = try parse(std.testing.allocator, &flag, &env);
+    defer from_flag.deinit(std.testing.allocator);
+    try std.testing.expectEqual(UuidDisplay.Mode.head_tail, from_flag.uuid_display);
+
+    const file = [_]OptionFile.Setting{.{ .name = "uuid-display", .value = "full" }};
+    var from_file = try parseWithSettings(std.testing.allocator, &plain, 1, &env, &file);
+    defer from_file.deinit(std.testing.allocator);
+    try std.testing.expectEqual(UuidDisplay.Mode.full, from_file.uuid_display);
+
+    const bad = [_][]const u8{ "thysql", "--uuid-display=long" };
+    try std.testing.expectError(Error.InvalidUuidDisplay, parse(std.testing.allocator, &bad, &env));
 }
 
 test "column names hide only in tab output with -ss or -N" {

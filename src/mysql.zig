@@ -9,6 +9,7 @@ const CsvOutput = @import("csv_output.zig");
 const JsonOutput = @import("json_output.zig");
 const SqlHighlight = @import("sql_highlight.zig");
 const Theme = @import("theme.zig");
+const UuidDisplay = @import("uuid_display.zig");
 
 const maxTableColumnDisplayWidth: usize = 1024;
 const crServerGoneError: u32 = 2006;
@@ -850,6 +851,52 @@ pub fn rewindResult(result: Result) void {
     C.mysql_data_seek(result, 0);
 }
 
+/// One value of a kept result set, for `\y <row> <column>`.
+pub const Cell = union(enum) {
+    /// The value as text, owned by the caller. A binary value is written as hex, as tables show it.
+    text: []u8,
+    null_value,
+    no_row,
+    no_column,
+};
+
+/// The value at `row`, counted from 1, in `column`: a column number counted from 1, or a column
+/// name. A name matches exactly first, then in any case, and may be quoted with backticks.
+pub fn findCell(allocator: Allocator, result: Result, row: u64, column: []const u8) !Cell {
+    const fields = resultFields(result);
+    const index = columnIndex(fields, column) orelse return .no_column;
+    if (row == 0 or row > C.mysql_num_rows(result)) return .no_row;
+
+    C.mysql_data_seek(result, row - 1);
+    const values = C.mysql_fetch_row(result) orelse return .no_row;
+    const lengths = C.mysql_fetch_lengths(result);
+    C.mysql_data_seek(result, 0);
+    if (values[index] == null) return .null_value;
+    const value = values[index][0..lengths[index]];
+    if (!isBinaryField(&fields[index])) return .{ .text = try allocator.dupe(u8, value) };
+
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    errdefer text.deinit();
+    Unicode.printHexValue(&text.writer, value, std.math.maxInt(usize)) catch return error.OutOfMemory;
+    return .{ .text = try text.toOwnedSlice() };
+}
+
+fn columnIndex(fields: []const C.struct_st_mysql_field, column: []const u8) ?usize {
+    if (std.fmt.parseUnsigned(usize, column, 10)) |number| {
+        if (number == 0 or number > fields.len) return null;
+        return number - 1;
+    } else |_| {}
+    var name = column;
+    if (name.len >= 2 and name[0] == '`' and name[name.len - 1] == '`') name = name[1 .. name.len - 1];
+    for (fields, 0..) |field, i| {
+        if (std.mem.eql(u8, field.name[0..field.name_length], name)) return i;
+    }
+    for (fields, 0..) |field, i| {
+        if (std.ascii.eqlIgnoreCase(field.name[0..field.name_length], name)) return i;
+    }
+    return null;
+}
+
 /// A stored result's column names and rows, as text. NULL is null.
 pub const ResultCopy = struct {
     columns: []const []const u8,
@@ -1028,6 +1075,98 @@ pub const RenderOptions = struct {
     /// JSON prints one member per line, indented, as the REPL does. False is compact.
     pretty: bool = false,
 };
+
+/// How the REPL draws table and vertical results for a person to read. The default draws every
+/// value whole, as batch output and `\y` do.
+pub const Display = struct {
+    /// Holds the per-column plan while a result set is drawn. Needed unless `uuid` is `full`.
+    allocator: ?Allocator = null,
+    uuid: UuidDisplay.Mode = .full,
+    /// Shortened UUIDs are OSC 8 hyperlinks to the whole value. Only for output straight to a terminal.
+    links: bool = false,
+};
+
+/// The columns of a table or vertical result, as `UuidDisplay` shortens them. Null when none is.
+const UuidPlan = struct {
+    columns: []UuidDisplay.Column,
+    links: bool,
+
+    fn column(plan: ?UuidPlan, index: usize) UuidDisplay.Column {
+        const self = plan orelse return .{};
+        return self.columns[index];
+    }
+};
+
+/// Decides how the UUIDs in each column of `result` are shortened. A column is planned when it has
+/// at least one UUID: a text UUID, or a 16-byte value in a binary column. Leaves the row cursor at
+/// the start.
+fn planUuidColumns(display: Display, result: [*c]C.struct_st_mysql_res) !?UuidPlan {
+    if (display.uuid == .full or result.*.data == null) return null;
+    const allocator = display.allocator orelse return null;
+    const fields = resultFields(result);
+    if (fields.len == 0) return null;
+
+    // The UUIDs of each column, as `UuidDisplay` compares them: the text, or the hex of a binary value.
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const found = try scratch.alloc(std.ArrayList([]const u8), fields.len);
+    for (found) |*list| list.* = .empty;
+
+    C.mysql_data_seek(result, 0);
+    while (C.mysql_fetch_row(result)) |row| {
+        const lengths = C.mysql_fetch_lengths(result);
+        for (fields, found, 0..) |*field, *list, i| {
+            if (row[i] == null) continue;
+            const value = row[i][0..lengths[i]];
+            if (!isUuidValue(field, value)) continue;
+            const key = if (isBinaryField(field)) try scratch.dupe(u8, &binaryUuidHex(value)) else value;
+            try list.append(scratch, key);
+        }
+    }
+    C.mysql_data_seek(result, 0);
+
+    const columns = try allocator.alloc(UuidDisplay.Column, fields.len);
+    var any = false;
+    for (columns, fields, found) |*column, *field, list| {
+        const full_width: usize = if (isBinaryField(field)) 2 + binary_uuid_hex_len else UuidDisplay.uuid_len;
+        column.* = UuidDisplay.Column.plan(display.uuid, list.items, full_width);
+        any = any or column.shortened();
+    }
+    if (!any) {
+        allocator.free(columns);
+        return null;
+    }
+    return .{ .columns = columns, .links = display.links };
+}
+
+const binary_uuid_len = 16;
+const binary_uuid_hex_len = binary_uuid_len * 2;
+
+/// True for a value that a UUID column shortens: a text UUID, or 16 bytes in a binary column.
+fn isUuidValue(field: *C.struct_st_mysql_field, value: []const u8) bool {
+    if (isBinaryField(field)) return value.len == binary_uuid_len;
+    return UuidDisplay.isUuid(value);
+}
+
+/// The hex digits of a 16-byte binary value, in upper case as tables show them, without the `0x`.
+fn binaryUuidHex(value: []const u8) [binary_uuid_hex_len]u8 {
+    return std.fmt.bytesToHex(value[0..binary_uuid_len].*, .upper);
+}
+
+/// Writes a UUID value in its column's short form. A binary value is shortened as its hex, and links
+/// to the `0x` hex, which a query can use as it is.
+fn writeShortUuid(out: *std.Io.Writer, column: UuidDisplay.Column, field: *C.struct_st_mysql_field, value: []const u8, link: bool) !void {
+    if (!isBinaryField(field)) return column.write(out, value, value, link);
+    const hex = binaryUuidHex(value);
+    const target = "0x".* ++ hex;
+    try column.write(out, &hex, &target, link);
+}
+
+fn freeUuidPlan(display: Display, plan: ?UuidPlan) void {
+    const self = plan orelse return;
+    display.allocator.?.free(self.columns);
+}
 
 /// Renders one result for batch and -e input. As in mysql.cc, table, tab and vertical
 /// print nothing for a result with no rows, and there is no footer. A CSV result with no
@@ -1216,6 +1355,17 @@ pub fn render_result(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res) !vo
 
 /// Table output. With column_names false the header row is omitted, as with mysql.cc -N.
 pub fn render_result_columns(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, column_names: bool) !void {
+    try renderTable(out, result, column_names, null);
+}
+
+/// Table output for the REPL, with UUID columns shortened as `display` says.
+pub fn render_result_display(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, display: Display) !void {
+    const plan = try planUuidColumns(display, result);
+    defer freeUuidPlan(display, plan);
+    try renderTable(out, result, true, plan);
+}
+
+fn renderTable(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, column_names: bool, plan: ?UuidPlan) !void {
     const numFields: usize = C.mysql_num_fields(result);
 
     if (C.mysql_num_rows(result) == 0) {
@@ -1243,8 +1393,11 @@ pub fn render_result_columns(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_
             _ = C.mysql_field_seek(result, 0);
             for (0..numFields) |i| {
                 const field = C.mysql_fetch_field(result) orelse return error.FetchFieldError;
+                const uuid = UuidPlan.column(plan, i);
                 const value_width = if (row[i] == null)
                     Unicode.escapedDisplayWidth("NULL")
+                else if (uuid.shortened() and isUuidValue(field, row[i][0..lengths[i]]))
+                    uuid.width()
                 else
                     renderedValueDisplayWidth(field, row[i][0..lengths[i]]);
                 field.*.max_length = @max(field.*.max_length, cappedTableWidth(value_width));
@@ -1280,7 +1433,7 @@ pub fn render_result_columns(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_
 
         const lengths = C.mysql_fetch_lengths(result);
 
-        try printMysqlRow(out, result, row, lengths, numFields);
+        try printMysqlRow(out, result, row, lengths, numFields, plan);
     }
 
     _ = C.mysql_field_seek(result, 0);
@@ -1294,6 +1447,11 @@ pub fn render_result_timed(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_re
 }
 
 pub fn render_result_timed_with_warnings(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, elapsed_ns: i96, warnings: u32) !void {
+    try render_result_timed_display(out, result, elapsed_ns, warnings, .{});
+}
+
+/// Table output with its footer, for the REPL, with UUID columns shortened as `display` says.
+pub fn render_result_timed_display(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, elapsed_ns: i96, warnings: u32, display: Display) !void {
     if (C.mysql_num_rows(result) == 0) {
         try out.print("Empty set", .{});
         try renderWarningCount(out, warnings);
@@ -1303,16 +1461,17 @@ pub fn render_result_timed_with_warnings(out: *std.Io.Writer, result: [*c]C.stru
         return;
     }
 
-    try render_result(out, result);
+    try render_result_display(out, result, display);
     try render_result_footer(out, result, elapsed_ns, warnings);
 }
 
 pub fn render_result_vertical(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res) !void {
-    try render_result_vertical_highlighted(out, result, null);
+    try render_result_vertical_highlighted(out, result, null, .{});
 }
 
-/// Vertical output where, with `highlight`, the SQL of a SHOW CREATE result is coloured.
-pub fn render_result_vertical_highlighted(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, highlight: ?*const SqlHighlight.Highlighter) !void {
+/// Vertical output where, with `highlight`, the SQL of a SHOW CREATE result is coloured, and UUID
+/// columns are shortened as `display` says.
+pub fn render_result_vertical_highlighted(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, highlight: ?*const SqlHighlight.Highlighter, display: Display) !void {
     const numFields: usize = C.mysql_num_fields(result);
 
     if (C.mysql_num_rows(result) == 0) {
@@ -1320,6 +1479,9 @@ pub fn render_result_vertical_highlighted(out: *std.Io.Writer, result: [*c]C.str
         try out.flush();
         return;
     }
+
+    const plan = try planUuidColumns(display, result);
+    defer freeUuidPlan(display, plan);
 
     _ = C.mysql_field_seek(result, 0);
     var maxNameLength: usize = 0;
@@ -1345,8 +1507,12 @@ pub fn render_result_vertical_highlighted(out: *std.Io.Writer, result: [*c]C.str
             try printPadding(out, maxNameLength - Unicode.escapedDisplayWidth(name));
             try Unicode.printEscapedValue(out, name, std.math.maxInt(usize));
             try out.print(": ", .{});
+            const uuid = UuidPlan.column(plan, i);
             if (row[i] == null) {
                 try out.print("NULL\n", .{});
+            } else if (uuid.shortened() and isUuidValue(field, row[i][0..lengths[i]])) {
+                try writeShortUuid(out, uuid, field, row[i][0..lengths[i]], plan.?.links);
+                try out.print("\n", .{});
             } else if (isBinaryField(field)) {
                 try Unicode.printHexValue(out, row[i][0..lengths[i]], std.math.maxInt(usize));
                 try out.print("\n", .{});
@@ -1369,10 +1535,10 @@ pub fn render_result_vertical_timed(out: *std.Io.Writer, result: [*c]C.struct_st
 }
 
 pub fn render_result_vertical_timed_with_warnings(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, elapsed_ns: i96, warnings: u32) !void {
-    try render_result_vertical_timed_highlighted(out, result, elapsed_ns, warnings, null);
+    try render_result_vertical_timed_highlighted(out, result, elapsed_ns, warnings, null, .{});
 }
 
-pub fn render_result_vertical_timed_highlighted(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, elapsed_ns: i96, warnings: u32, highlight: ?*const SqlHighlight.Highlighter) !void {
+pub fn render_result_vertical_timed_highlighted(out: *std.Io.Writer, result: [*c]C.struct_st_mysql_res, elapsed_ns: i96, warnings: u32, highlight: ?*const SqlHighlight.Highlighter, display: Display) !void {
     if (C.mysql_num_rows(result) == 0) {
         try out.print("Empty set", .{});
         try renderWarningCount(out, warnings);
@@ -1382,7 +1548,7 @@ pub fn render_result_vertical_timed_highlighted(out: *std.Io.Writer, result: [*c
         return;
     }
 
-    try render_result_vertical_highlighted(out, result, highlight);
+    try render_result_vertical_highlighted(out, result, highlight, display);
     try out.print("\n", .{});
     try render_result_footer(out, result, elapsed_ns, warnings);
 }
@@ -1420,15 +1586,20 @@ fn printMysqlRow(
     row: C.MYSQL_ROW,
     lengths: [*c]c_ulong,
     numFields: usize,
+    plan: ?UuidPlan,
 ) !void {
     _ = C.mysql_field_seek(result, 0);
     for (0..numFields) |i| {
         const field = C.mysql_fetch_field(result) orelse return error.FetchFieldError;
-        // const name = field.*.name[0..field.*.name_length];
         const dataLength = if (row[i] == null) "NULL".len else lengths[i];
         const value = if (row[i] == null) "NULL" else row[i][0..dataLength];
 
-        try printDataCell(out, field, value, field.*.max_length, isNumericType(field.*.type), row[i] == null);
+        const uuid = UuidPlan.column(plan, i);
+        if (uuid.shortened() and row[i] != null and isUuidValue(field, value)) {
+            try printUuidCell(out, uuid, field, value, field.*.max_length, plan.?.links);
+        } else {
+            try printDataCell(out, field, value, field.*.max_length, isNumericType(field.*.type), row[i] == null);
+        }
     }
     try out.print("|\n", .{});
 }
@@ -1478,6 +1649,14 @@ fn printHeaderCell(out: *std.Io.Writer, value: []const u8, width: usize) !void {
     const value_width = @min(Unicode.escapedDisplayWidth(value), width);
     try Unicode.printEscapedValue(out, value, width);
     try printPadding(out, if (width >= value_width) width - value_width else 0);
+    try out.printAsciiChar(' ', .{});
+}
+
+/// A shortened UUID, left aligned like any text.
+fn printUuidCell(out: *std.Io.Writer, uuid: UuidDisplay.Column, field: *C.struct_st_mysql_field, value: []const u8, width: usize, link: bool) !void {
+    try out.writeAll("| ");
+    try writeShortUuid(out, uuid, field, value, link);
+    try printPadding(out, width -| uuid.width());
     try out.printAsciiChar(' ', .{});
 }
 
@@ -1603,6 +1782,19 @@ const MysqlRowStorage2 = extern struct {
     lengths: [2]c_ulong,
 };
 
+/// Room for two UUIDs.
+const MysqlRowStorageWide = extern struct {
+    values: [3][*c]u8,
+    bytes: [96]u8,
+    lengths: [2]c_ulong,
+};
+
+const MysqlRowStorage3Wide = extern struct {
+    values: [4][*c]u8,
+    bytes: [96]u8,
+    lengths: [3]c_ulong,
+};
+
 const MysqlRowStorage3 = extern struct {
     values: [4][*c]u8,
     bytes: [48]u8,
@@ -1648,7 +1840,7 @@ fn initMysqlRowStorageLarge(storage: *MysqlRowStorageLarge, value: []const u8) v
     storage.values[1] = &storage.bytes[value.len + 1];
 }
 
-fn initMysqlRowStorage2(storage: *MysqlRowStorage2, value1: []const u8, value2: []const u8) void {
+fn initMysqlRowStorage2(storage: anytype, value1: []const u8, value2: []const u8) void {
     storage.* = .{
         .values = .{ null, null, null },
         .bytes = @splat(0),
@@ -1664,7 +1856,7 @@ fn initMysqlRowStorage2(storage: *MysqlRowStorage2, value1: []const u8, value2: 
     storage.values[2] = &storage.bytes[endOffset];
 }
 
-fn initMysqlRowStorage3(storage: *MysqlRowStorage3, value1: []const u8, value2: []const u8, value3: ?[]const u8) void {
+fn initMysqlRowStorage3(storage: anytype, value1: []const u8, value2: []const u8, value3: ?[]const u8) void {
     storage.* = .{
         .values = .{ null, null, null, null },
         .bytes = @splat(0),
@@ -2468,7 +2660,7 @@ test "vertical output colours the SQL of SHOW CREATE only with a highlighter" {
     var writer: std.Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
     const highlighter: SqlHighlight.Highlighter = .{ .lexer = .{}, .theme = Theme.default };
-    try render_result_vertical_highlighted(&writer.writer, &result, &highlighter);
+    try render_result_vertical_highlighted(&writer.writer, &result, &highlighter, .{});
     const theme = highlighter.theme;
     const want = try std.fmt.allocPrint(gpa, "*************************** 1. row ***************************\n" ++
         "       Table: t\n" ++
@@ -2990,4 +3182,223 @@ test "render multiple rows with one bottom border" {
         \\
     ;
     try expectRendered(&result, expect);
+}
+
+const uuid_a = "0193b4c2-7e1a-7c3f-9a2d-5f8e1b6c4d27";
+const uuid_b = "0193b4c2-7e1b-7a01-b3c4-2e9f0a7d1c88";
+
+/// Two rows of (id, name) where id holds `first_id` and `second_id`.
+const UuidRows = struct {
+    fields: [2]C.struct_st_mysql_field,
+    storage: [2]MysqlRowStorageWide,
+    rows: [2]C.struct_st_mysql_rows,
+    data: C.struct_st_mysql_data,
+    result: C.struct_st_mysql_res,
+
+    fn init(self: *UuidRows, first_id: []const u8, second_id: []const u8) void {
+        self.fields = .{
+            mysqlFieldWithFlags("id", 36, C.MYSQL_TYPE_STRING, 0),
+            mysqlField("name", 5, C.MYSQL_TYPE_VAR_STRING),
+        };
+        initMysqlRowStorage2(&self.storage[1], second_id, "bravo");
+        initMysqlRowStorage2(&self.storage[0], first_id, "alpha");
+        self.rows[1] = mysqlRow(&self.storage[1], null);
+        self.rows[0] = mysqlRow(&self.storage[0], &self.rows[1]);
+        self.data = mysqlData(&self.rows[0], 2, self.fields.len);
+        self.result = mysqlResult(&self.fields, &self.data, &self.storage[0].lengths);
+    }
+};
+
+fn expectDisplayTable(result: *C.struct_st_mysql_res, display: Display, expect: []const u8) !void {
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    C.mysql_data_seek(result, 0);
+    try render_result_display(&writer.writer, result, display);
+    try std.testing.expectEqualStrings(expect, writer.written());
+}
+
+test "table output shortens a UUID column as the display says" {
+    var rows: UuidRows = undefined;
+    rows.init(uuid_a, uuid_b);
+    const gpa = std.testing.allocator;
+
+    try expectDisplayTable(&rows.result, .{ .allocator = gpa, .uuid = .short },
+        \\+-------+-------+
+        \\| id    | name  |
+        \\+-------+-------+
+        \\| …4d27 | alpha |
+        \\| …1c88 | bravo |
+        \\+-------+-------+
+        \\
+    );
+    try expectDisplayTable(&rows.result, .{ .allocator = gpa, .uuid = .head_tail },
+        \\+-----------+-------+
+        \\| id        | name  |
+        \\+-----------+-------+
+        \\| 0193…4d27 | alpha |
+        \\| 0193…1c88 | bravo |
+        \\+-----------+-------+
+        \\
+    );
+    try expectDisplayTable(&rows.result, .{ .allocator = gpa, .uuid = .full },
+        \\+--------------------------------------+-------+
+        \\| id                                   | name  |
+        \\+--------------------------------------+-------+
+        \\| 0193b4c2-7e1a-7c3f-9a2d-5f8e1b6c4d27 | alpha |
+        \\| 0193b4c2-7e1b-7a01-b3c4-2e9f0a7d1c88 | bravo |
+        \\+--------------------------------------+-------+
+        \\
+    );
+}
+
+test "a column shortens its UUIDs and shows its other values as they are" {
+    var rows: UuidRows = undefined;
+    rows.init(uuid_a, "871");
+    try expectDisplayTable(&rows.result, .{ .allocator = std.testing.allocator, .uuid = .short },
+        \\+-------+-------+
+        \\| id    | name  |
+        \\+-------+-------+
+        \\| …4d27 | alpha |
+        \\| 871   | bravo |
+        \\+-------+-------+
+        \\
+    );
+}
+
+test "16-byte binary values are shortened as hex and link to the 0x form" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlBinaryField("rid", 16, C.MYSQL_TYPE_STRING),
+        mysqlField("n", 1, C.MYSQL_TYPE_LONG),
+    };
+    var row2_storage: MysqlRowStorageWide = undefined;
+    initMysqlRowStorage2(&row2_storage, "\x01\xA2\x9E\xEA\xB7\xD6\x80\x01\xFF\x10\x57\xFD\x8C\xA6\x1B\x99", "2");
+    var row1_storage: MysqlRowStorageWide = undefined;
+    initMysqlRowStorage2(&row1_storage, "\x01\xA2\x9E\xEA\xB7\xD6\x80\x00\xFF\x10\x38\x98\x3A\xAA\x57\xEB", "1");
+    var row2 = mysqlRow(&row2_storage, null);
+    var row1 = mysqlRow(&row1_storage, &row2);
+    var data = mysqlData(&row1, 2, fields.len);
+    var result = mysqlResult(&fields, &data, &row1_storage.lengths);
+    const gpa = std.testing.allocator;
+
+    try expectDisplayTable(&result, .{ .allocator = gpa, .uuid = .short },
+        \\+-------+---+
+        \\| rid   | n |
+        \\+-------+---+
+        \\| …57EB | 1 |
+        \\| …1B99 | 2 |
+        \\+-------+---+
+        \\
+    );
+    try expectDisplayTable(&result, .{ .allocator = gpa, .uuid = .head_tail, .links = true }, "+-----------+---+\n" ++
+        "| rid       | n |\n" ++
+        "+-----------+---+\n" ++
+        "| \x1b]8;;0x01A29EEAB7D68000FF1038983AAA57EB\x1b\\01A2…57EB\x1b]8;;\x1b\\ | 1 |\n" ++
+        "| \x1b]8;;0x01A29EEAB7D68001FF1057FD8CA61B99\x1b\\01A2…1B99\x1b]8;;\x1b\\ | 2 |\n" ++
+        "+-----------+---+\n");
+}
+
+test "a NULL in a UUID column stays NULL and the rest are shortened" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlFieldWithFlags("id", 36, C.MYSQL_TYPE_STRING, 0),
+        mysqlField("n", 1, C.MYSQL_TYPE_LONG),
+        mysqlFieldWithFlags("parent", 36, C.MYSQL_TYPE_STRING, 0),
+    };
+    // Row one is (uuid_a, 1, NULL) and row two is (uuid_b, 2, NULL).
+    var row1_storage: MysqlRowStorage3Wide = undefined;
+    initMysqlRowStorage3(&row1_storage, uuid_a, "1", null);
+    var row2_storage: MysqlRowStorage3Wide = undefined;
+    initMysqlRowStorage3(&row2_storage, uuid_b, "2", null);
+    var row2 = mysqlRow(&row2_storage, null);
+    var row1 = mysqlRow(&row1_storage, &row2);
+    var data = mysqlData(&row1, 2, fields.len);
+    var result = mysqlResult(&fields, &data, &row1_storage.lengths);
+
+    try expectDisplayTable(&result, .{ .allocator = std.testing.allocator, .uuid = .short },
+        \\+-------+---+--------+
+        \\| id    | n | parent |
+        \\+-------+---+--------+
+        \\| …4d27 | 1 | NULL   |
+        \\| …1c88 | 2 | NULL   |
+        \\+-------+---+--------+
+        \\
+    );
+}
+
+test "shortened UUIDs link to the whole value when links are on" {
+    var rows: UuidRows = undefined;
+    rows.init(uuid_a, uuid_b);
+    try expectDisplayTable(&rows.result, .{ .allocator = std.testing.allocator, .uuid = .short, .links = true }, "+-------+-------+\n" ++
+        "| id    | name  |\n" ++
+        "+-------+-------+\n" ++
+        "| \x1b]8;;" ++ uuid_a ++ "\x1b\\…4d27\x1b]8;;\x1b\\ | alpha |\n" ++
+        "| \x1b]8;;" ++ uuid_b ++ "\x1b\\…1c88\x1b]8;;\x1b\\ | bravo |\n" ++
+        "+-------+-------+\n");
+}
+
+test "vertical output shortens a UUID column too" {
+    var rows: UuidRows = undefined;
+    rows.init(uuid_a, uuid_b);
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    try render_result_vertical_highlighted(&writer.writer, &rows.result, null, .{ .allocator = std.testing.allocator, .uuid = .short });
+    try std.testing.expectEqualStrings(
+        \\*************************** 1. row ***************************
+        \\  id: …4d27
+        \\name: alpha
+        \\*************************** 2. row ***************************
+        \\  id: …1c88
+        \\name: bravo
+        \\
+    , writer.written());
+}
+
+test "the plain table and vertical renderers, which \\y uses, keep whole UUIDs" {
+    var rows: UuidRows = undefined;
+    rows.init(uuid_a, uuid_b);
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    try render_result(&writer.writer, &rows.result);
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), uuid_a) != null);
+}
+
+test "findCell finds a value by row and column name or number" {
+    var rows: UuidRows = undefined;
+    rows.init(uuid_a, uuid_b);
+    const gpa = std.testing.allocator;
+
+    const by_name = try findCell(gpa, &rows.result, 2, "id");
+    defer gpa.free(by_name.text);
+    try std.testing.expectEqualStrings(uuid_b, by_name.text);
+
+    const by_number = try findCell(gpa, &rows.result, 1, "2");
+    defer gpa.free(by_number.text);
+    try std.testing.expectEqualStrings("alpha", by_number.text);
+
+    const any_case = try findCell(gpa, &rows.result, 1, "`ID`");
+    defer gpa.free(any_case.text);
+    try std.testing.expectEqualStrings(uuid_a, any_case.text);
+
+    try std.testing.expectEqual(Cell.no_row, try findCell(gpa, &rows.result, 3, "id"));
+    try std.testing.expectEqual(Cell.no_row, try findCell(gpa, &rows.result, 0, "id"));
+    try std.testing.expectEqual(Cell.no_column, try findCell(gpa, &rows.result, 1, "missing"));
+    try std.testing.expectEqual(Cell.no_column, try findCell(gpa, &rows.result, 1, "3"));
+}
+
+test "findCell reports NULL and writes binary values as hex" {
+    var fields = [_]C.struct_st_mysql_field{
+        mysqlBinaryField("b", 2, C.MYSQL_TYPE_STRING),
+        mysqlField("x", 1, C.MYSQL_TYPE_VAR_STRING),
+        mysqlFieldWithFlags("n", 4, C.MYSQL_TYPE_VAR_STRING, 0),
+    };
+    var row_storage: MysqlRowStorage3 = undefined;
+    initMysqlRowStorage3(&row_storage, "\x01\xab", "x", null);
+    var row = mysqlRow(&row_storage, null);
+    var data = mysqlData(&row, 1, fields.len);
+    var result = mysqlResult(&fields, &data, &row_storage.lengths);
+    const gpa = std.testing.allocator;
+
+    const binary = try findCell(gpa, &result, 1, "b");
+    defer gpa.free(binary.text);
+    try std.testing.expectEqualStrings("0x01AB", binary.text);
+    try std.testing.expectEqual(Cell.null_value, try findCell(gpa, &result, 1, "n"));
 }

@@ -447,13 +447,16 @@ at the start of a statement, such as `\P less` on its own line.
 - `prompt [fmt]`, `\R [fmt]`: sets the prompt. With no argument it returns to the default.
   The text after the command is kept as typed, including trailing spaces.
 - `rehash`, `\#`: reloads the names used for completion.
-- `yank [format]`, `\y [format]`: copies the last result set to the clipboard. This is
-  thysql's own command, not from mysql.cc. See [output formats](#output-formats).
-- `\f`, `\replicas N` and `\watch [s]` are thysql's own statement tools. Each goes on its own
+- `yank [format]`, `\y [format]`: copies the last result set to the clipboard. `\y <row>
+  <column>` copies one value. This is thysql's own command, not from mysql.cc. See
+  [clipboard](#clipboard).
+- `\f`, `\ids [style]`, `\replicas N` and `\watch [s]` are thysql's own statement tools. Each goes on its own
   line, at the main or `->` prompt, and acts on the statement being typed, else the last one
   run, failed or not. They are interactive only.
 - `\f`: puts the statement, formatted, in the line editor. See
   [format a statement](#format-a-statement).
+- `\ids [style]`: prints the last result set again with UUIDs `short`, `head-tail` or `full`
+  (the default), or runs a pending statement that way. See [UUIDs](#uuids).
 - `\replicas N`: runs the statement once on each backend that N fresh connections reach.
   thysql's own command. See [replicas](#replicas).
 - `\watch [s]`: runs the pending statement, or else the last one, on the same session, then
@@ -587,6 +590,16 @@ Copied 50 rows as csv to the clipboard (1.2 KB).
 
 Tab completes the format: `\y j<Tab>` becomes `\y json`, and `\y <Tab>` lists them all.
 
+`\y <row> <column>` copies one value, whole and unescaped. The row counts from 1, as the rows
+are shown. The column is a name, matched exactly and then in any case, or a number counted
+from 1. A binary value is copied as hex, as the table shows it. This is how to copy a UUID
+that the table shows shortened (see [UUIDs](#uuids)).
+
+```
+thysql> \y 2 id
+Copied row 2, column id to the clipboard (36 bytes).
+```
+
 - Only the last result set of a statement is kept. A statement that returns no result set
   leaves it alone. A result set over `clipboard-max-bytes` is not kept, and `\y` says so.
 - `clipboard-max-bytes` defaults to `64M`. Sizes take `K`, `M` or `G` for powers of 1024, or
@@ -605,6 +618,57 @@ Tab completes the format: `\y j<Tab>` becomes `\y json`, and `\y <Tab>` lists th
 clipboard-format = csv
 clipboard-command = pbcopy
 clipboard-max-bytes = 512K
+```
+
+## UUIDs
+
+Table and vertical results in the REPL shorten UUIDs: 36-character text UUIDs, and 16-byte
+values in binary columns such as `BINARY(16)`, which tables show as `0x` hex. Other values in
+the same column are shown as they are. `uuid-display` picks the style:
+
+- `short` (the default): `…` and the last characters, at least 4, as many as it takes to tell
+  the column's values apart. For UUIDv7, whose first characters are a timestamp, the tail is
+  the part that differs. When every value in the column ends in zeros, the 4 are counted past
+  them: `…527B00000000`, not `…0000`.
+- `head-tail`: the first 4 characters, `…`, and the same tail.
+- `full`: the whole value.
+
+```
++-------+-------+     +-----------+-------+
+| id    | name  |     | id        | name  |
++-------+-------+     +-----------+-------+
+| …4d27 | alpha |     | 0193…4d27 | alpha |
+| …1c88 | bravo |     | 0193…1c88 | bravo |
++-------+-------+     +-----------+-------+
+    short                 head-tail
+```
+
+- Each shortened value is an OSC 8 hyperlink to the whole UUID (the `0x` hex for a binary
+  one, which a query takes as it is). A terminal that supports them (iTerm2, kitty, WezTerm,
+  Ghostty, VS Code and others) gets the full value from Copy Link, or opens it on cmd-click.
+  Selecting the text copies what is shown, so use `\y <row> <column>` for the full value in
+  any terminal.
+- The links are left out when results go through a pager. The tee file gets the shortened
+  text without them.
+- `\ids [style]` on its own line prints the last result set again in that style, `full` when
+  none is given, in the same layout and without running the statement again: the rows are the
+  ones you saw, and a write is not repeated. It uses the result set `\y` keeps, so one over
+  `clipboard-max-bytes` can't be printed again. Typed after a statement that has no delimiter
+  yet, it runs that statement in the style. Either way the style is for that one result.
+
+  ```text
+  app> select * from accounts limit 1\G
+      id: …4d27
+  app> \ids
+      id: 0193b4c2-7e1a-7c3f-9a2d-5f8e1b6c4d27
+  ```
+- Only the REPL shortens, and only when stdout is a terminal. Batch and `-e` output, the
+  tab, JSON and CSV formats, and everything `\y` copies keep the whole value.
+
+```sh
+# ~/.my.cnf
+[client]
+uuid-display = head-tail
 ```
 
 ## replicas
